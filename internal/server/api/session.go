@@ -1,11 +1,13 @@
 package api
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -14,7 +16,25 @@ import (
 	"syna/internal/server/db"
 )
 
-const sessionNonceSize = 32
+const (
+	sessionNonceSize    = 32
+	maxSessionBodyBytes = 16 << 10
+)
+
+func decodeSessionRequest(w http.ResponseWriter, r *http.Request, dst any) bool {
+	// Count the entire body, including trailing bytes after the first JSON value.
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSessionBodyBytes))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", "session body too large")
+		return false
+	}
+	if err != nil || decodeJSON(bytes.NewReader(body), dst) != nil {
+		writeError(w, http.StatusBadRequest, "bad_json", "invalid JSON body")
+		return false
+	}
+	return true
+}
 
 func (a *API) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -22,8 +42,7 @@ func (a *API) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req protocol.SessionStartRequest
-	if err := decodeJSON(r.Body, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_json", "invalid JSON body")
+	if !decodeSessionRequest(w, r, &req) {
 		return
 	}
 	if req.WorkspaceID == "" {
@@ -108,8 +127,7 @@ func (a *API) handleSessionFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req protocol.SessionFinishRequest
-	if err := decodeJSON(r.Body, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_json", "invalid JSON body")
+	if !decodeSessionRequest(w, r, &req) {
 		return
 	}
 	if req.WorkspaceID == "" {
