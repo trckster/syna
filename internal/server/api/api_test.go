@@ -859,3 +859,29 @@ func ptrInt64(v int64) *int64 {
 func base64Raw(b []byte) string {
 	return strings.TrimRight(base64.StdEncoding.EncodeToString(b), "=")
 }
+
+func TestSessionBodyLimit(t *testing.T) {
+	api, _ := newAPITestHarness(t)
+	handler := api.Handler()
+	for _, path := range []string{"/v1/session/start", "/v1/session/finish"} {
+		t.Run(path, func(t *testing.T) {
+			for _, tc := range []struct {
+				size   int
+				status int
+				code   string
+			}{
+				{maxSessionBodyBytes, http.StatusBadRequest, "bad_workspace_id"},
+				{maxSessionBodyBytes + 1, http.StatusRequestEntityTooLarge, "body_too_large"},
+			} {
+				body := "{}" + strings.Repeat(" ", tc.size-2)
+				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+				req.ContentLength = -1
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.code) {
+					t.Errorf("%d bytes: got %d %s, want %d %s", tc.size, rec.Code, rec.Body.String(), tc.status, tc.code)
+				}
+			}
+		})
+	}
+}
