@@ -2148,7 +2148,7 @@ func TestIntegrationStatusSurfacesScannerWarnings(t *testing.T) {
 	}
 }
 
-func TestIntegrationDirectoryMTimeOnlyDoesNotPublishEcho(t *testing.T) {
+func TestIntegrationMTimeOnlyDoesNotPublishEcho(t *testing.T) {
 	h := newIntegrationHarness(t)
 	defer h.Close()
 
@@ -2180,6 +2180,10 @@ func TestIntegrationDirectoryMTimeOnlyDoesNotPublishEcho(t *testing.T) {
 	}
 
 	wantMTime := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	note := filepath.Join(rootDir, "note.txt")
+	if err := os.Chtimes(note, wantMTime, wantMTime); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Chtimes(rootDir, wantMTime, wantMTime); err != nil {
 		t.Fatalf("Chtimes(root): %v", err)
 	}
@@ -2191,7 +2195,7 @@ func TestIntegrationDirectoryMTimeOnlyDoesNotPublishEcho(t *testing.T) {
 		t.Fatalf("CurrentSeq(after): %v", err)
 	}
 	if after != before {
-		t.Fatalf("directory mtime echo advanced server sequence from %d to %d", before, after)
+		t.Fatalf("mtime echo advanced server sequence from %d to %d", before, after)
 	}
 	entries, err := d.stateDB.EntriesForRoot(root.RootID)
 	if err != nil {
@@ -2200,6 +2204,35 @@ func TestIntegrationDirectoryMTimeOnlyDoesNotPublishEcho(t *testing.T) {
 	if got := entries[""].MTimeNS; got != wantMTime.UnixNano() {
 		t.Fatalf("local directory mtime baseline = %d want %d", got, wantMTime.UnixNano())
 	}
+	if got := entries["note.txt"].MTimeNS; got != wantMTime.UnixNano() {
+		t.Fatalf("local file mtime baseline = %d want %d", got, wantMTime.UnixNano())
+	}
+
+	checkSeq := func(want int64) {
+		t.Helper()
+		if err := d.rescanRoot(context.Background(), root.RootID); err != nil {
+			t.Fatal(err)
+		}
+		got, err := h.serverDB.CurrentSeq(d.cfg.WorkspaceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("server sequence = %d want %d", got, want)
+		}
+	}
+	checkSeq(before)
+	if err := os.WriteFile(note, []byte("world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(note, wantMTime, wantMTime); err != nil {
+		t.Fatal(err)
+	}
+	checkSeq(before + 1)
+	if err := os.Chmod(note, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	checkSeq(before + 2)
 }
 
 func TestIntegrationDeletedWatchedDirectoryBecomesRemovedRoot(t *testing.T) {

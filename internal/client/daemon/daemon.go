@@ -2028,22 +2028,20 @@ func (d *Daemon) rescanRootHintWithRetry(ctx context.Context, rootID, relPathHin
 		if ok {
 			baseSeq = old.CurrentSeq
 		}
-		if item.Kind == protocol.RootKindDir {
-			if !forceEntries && ok && !old.Deleted && old.Kind == protocol.RootKindDir && old.Mode == item.Mode {
-				// Child creation, replacement, and deletion all change the parent
-				// directory mtime. Those child events already describe the logical
-				// change, so publishing another dir_put creates feedback between
-				// devices. Keep the local scan baseline current without changing the
-				// server path head; existing directories only need an event for a
-				// meaningful metadata change such as chmod.
-				if old.MTimeNS != item.MTimeNS {
-					old.MTimeNS = item.MTimeNS
-					if err := d.stateDB.UpsertEntry(old); err != nil {
-						return err
-					}
+		// Directory updates and file replacements can change local timestamps
+		// without changing content or permissions. Keep the local baseline
+		// current without publishing an echo or advancing the path head.
+		if !forceEntries && ok && !old.Deleted && old.Kind == item.Kind && old.Mode == item.Mode &&
+			(item.Kind == protocol.RootKindDir || old.ContentSHA256 == item.ContentSHA256) {
+			if old.MTimeNS != item.MTimeNS {
+				old.MTimeNS = item.MTimeNS
+				if err := d.stateDB.UpsertEntry(old); err != nil {
+					return err
 				}
-				continue
 			}
+			continue
+		}
+		if item.Kind == protocol.RootKindDir {
 			resp, err := d.submitEventForIncarnation(ctx, rootID, pathID, "", protocol.EventDirPut, &baseSeq, expectedRootSeq, protocol.DirPutPayload{
 				Path:    item.RelPath,
 				Mode:    item.Mode,
@@ -2079,9 +2077,6 @@ func (d *Daemon) rescanRootHintWithRetry(ctx context.Context, rootID, relPathHin
 			}); err != nil {
 				return err
 			}
-			continue
-		}
-		if !forceEntries && ok && !old.Deleted && old.Kind == protocol.RootKindFile && old.ContentSHA256 == item.ContentSHA256 && old.Mode == item.Mode && old.MTimeNS == item.MTimeNS {
 			continue
 		}
 		suppressEntry, err := d.shouldSuppressIgnoredEntry(rootID, item, time.Now().UTC())
