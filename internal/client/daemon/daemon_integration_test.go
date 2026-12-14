@@ -561,6 +561,14 @@ func TestIntegrationAddRootRecoversPeerDirectoryHeadRace(t *testing.T) {
 	setHome(t, home1)
 	peerSubmittedDirs := false
 	err = first.AddRootWithProgress(context.Background(), rootDir1, func(progress AddProgress) {
+		status, statusErr := first.Status()
+		if statusErr != nil || status.Activity == nil || status.Activity.Syncing == 0 {
+			t.Fatalf("status during add: %+v, %v", status, statusErr)
+		}
+		if progress.Message == "uploading file" && status.Activity.Uploading == 0 {
+			t.Fatalf("upload not visible during transfer: %+v", status.Activity)
+		}
+
 		if peerSubmittedDirs || progress.Stage != "syncing" || progress.Message != "synced file" {
 			return
 		}

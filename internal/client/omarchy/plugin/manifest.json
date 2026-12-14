@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "syna.status",
+  "name": "Syna",
+  "version": "1.0.0",
+  "author": "trckster",
+  "description": "Local Syna sync activity and health",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Syna",
+    "description": "Sync activity, connection, and issues",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

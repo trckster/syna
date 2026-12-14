@@ -88,6 +88,8 @@ syna key show               Print the stored workspace recovery key
 syna add <path>             Start syncing a file or directory
 syna rm <path>              Stop syncing a path without deleting local files
 syna status                 Show sync and connection state
+syna status --watch         Stream local status changes as JSON lines
+syna panel install          Add the Omarchy status panel
 syna uninstall              Remove Syna from this client
 syna version                Show client version
 syna service refresh        Refresh and restart the user service
@@ -105,6 +107,41 @@ On systems with user systemd, the daemon is managed as:
 ```bash
 systemctl --user status syna.service
 ```
+
+## Omarchy status panel
+
+On an Omarchy desktop with the Quickshell bar, run:
+
+```bash
+syna panel install
+```
+
+This installs the bundled `syna.status` widget under
+`$XDG_CONFIG_HOME/omarchy/plugins` (default `~/.config/omarchy/plugins`) and adds
+it to the right of the bar. Click **Syna** for connection details, pending
+operations, warnings, and synced paths. English and Russian are included; the
+panel follows the shell language and theme.
+
+The indicator distinguishes downloading (`↓`), uploading (`↑`), both (`↕`),
+checking files or syncing (`↻`), and up to date (`✓`). It also reports connecting,
+catching up, queued changes, warnings, sync errors, nonempty destination blocks,
+disconnection, an unavailable daemon, and a workspace removed from the server.
+A live connection alone does not mean all transfers have finished. Older daemons
+show an update notice until `syna service refresh` restarts them with this binary.
+
+The widget runs `syna status --watch`, reading the local Unix socket twice per
+second and emitting JSON only when the status changes. It never starts the daemon
+or makes network requests. Very short operations may finish between samples.
+Pause or resume monitoring from the panel, or disable it with:
+
+```bash
+omarchy bar set syna.status enabled false --json
+```
+
+The installed widget records the absolute path of the installing binary. Run
+`syna panel install` again after moving the binary or updating the widget.
+Remove it from the bar with `omarchy plugin disable syna.status`; its files can
+then be removed from `~/.config/omarchy/plugins/syna.status`.
 
 ## Upgrading the client
 

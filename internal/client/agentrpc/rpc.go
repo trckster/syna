@@ -2,11 +2,13 @@ package agentrpc
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"time"
 )
 
 type Request struct {
@@ -36,19 +38,28 @@ type Progress struct {
 }
 
 func Call(socketPath, method string, req any, resp any) error {
-	return call(socketPath, method, req, resp, false, nil)
+	return call(context.Background(), socketPath, method, req, resp, false, nil)
 }
 
 func CallWithProgress(socketPath, method string, req any, resp any, onProgress func(Progress)) error {
-	return call(socketPath, method, req, resp, true, onProgress)
+	return call(context.Background(), socketPath, method, req, resp, true, onProgress)
 }
 
-func call(socketPath, method string, req any, resp any, streamProgress bool, onProgress func(Progress)) error {
-	conn, err := net.Dial("unix", socketPath)
+func CallContext(ctx context.Context, socketPath, method string, req any, resp any) error {
+	return call(ctx, socketPath, method, req, resp, false, nil)
+}
+
+func call(ctx context.Context, socketPath, method string, req any, resp any, streamProgress bool, onProgress func(Progress)) error {
+	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
 	var params json.RawMessage
 	if req != nil {
 		b, err := json.Marshal(req)

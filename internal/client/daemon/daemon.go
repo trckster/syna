@@ -35,6 +35,8 @@ import (
 )
 
 type Daemon struct {
+	activityMu      sync.Mutex
+	activity        protocol.SyncActivity
 	paths           commoncfg.ClientPaths
 	configs         *configstore.Store
 	stateDB         *state.DB
@@ -266,6 +268,7 @@ func (d *Daemon) Connect(ctx context.Context, req ConnectRequest) (*ConnectRespo
 }
 
 func (d *Daemon) ConnectWithProgress(ctx context.Context, req ConnectRequest, progress AddProgressFunc) (*ConnectResponse, error) {
+	defer d.beginActivity("syncing")()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var tracker *connectProgress
@@ -443,6 +446,7 @@ func (d *Daemon) AddRoot(ctx context.Context, input string) error {
 }
 
 func (d *Daemon) AddRootWithProgress(ctx context.Context, input string, progress AddProgressFunc) (returnErr error) {
+	defer d.beginActivity("syncing")()
 	d.syncMu.Lock()
 	defer d.syncMu.Unlock()
 	d.mu.Lock()
@@ -480,7 +484,9 @@ func (d *Daemon) AddRootWithProgress(ctx context.Context, input string, progress
 		Message: "counting files",
 		Path:    homeRelPath,
 	})
+	finishScan := d.beginActivity("scanning")
 	scan, err := scanner.ScanRoot(absPath)
+	finishScan()
 	if err != nil {
 		return err
 	}
@@ -741,11 +747,14 @@ func (d *Daemon) resolveDirectoryConflict(ctx context.Context, root state.Root, 
 var errRetryInitialReconcile = errors.New("retry initial reconciliation after applying a conflicting head")
 
 func (d *Daemon) reconcileInitialRoot(ctx context.Context, rootID string, rootCreatedSeq int64) error {
+	defer d.beginActivity("syncing")()
 	root, err := d.stateDB.RootByID(rootID)
 	if err != nil {
 		return err
 	}
+	finishScan := d.beginActivity("scanning")
 	scan, err := scanner.ScanRoot(root.TargetAbsPath)
+	finishScan()
 	if err != nil {
 		return err
 	}
@@ -1080,7 +1089,9 @@ func (d *Daemon) Status() (*protocol.WorkspaceStatus, error) {
 	pending, _ := d.stateDB.CountPendingOps()
 	warnings, _ := d.stateDB.ListWarnings()
 	executableID, _ := buildinfo.ExecutableID()
+	activity := d.currentActivity()
 	status := &protocol.WorkspaceStatus{
+		Activity:           &activity,
 		DaemonExecutableID: executableID,
 		DaemonVersion:      buildinfo.String(),
 		ServerURL:          st.ServerURL,
@@ -1129,6 +1140,7 @@ func (d *Daemon) submitEvent(ctx context.Context, rootID, pathID string, rootKin
 }
 
 func (d *Daemon) submitEventForIncarnation(ctx context.Context, rootID, pathID string, rootKind protocol.RootKind, eventType protocol.EventType, baseSeq *int64, rootCreatedSeq int64, payload any, objectRefs []string) (*protocol.EventSubmitResponse, error) {
+	defer d.beginActivity("uploading")()
 	plain, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -1763,6 +1775,7 @@ func (d *Daemon) ensureRootFromDescriptor(root protocol.BootstrapRoot) (bool, er
 }
 
 func (d *Daemon) applyRemoteEvent(ctx context.Context, event protocol.EventRecord) error {
+	defer d.beginActivity("downloading")()
 	root, err := d.stateDB.RootByID(event.RootID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -1948,6 +1961,7 @@ func (d *Daemon) rescanRootWithRetry(ctx context.Context, rootID string, allowRe
 }
 
 func (d *Daemon) rescanRootHintWithRetry(ctx context.Context, rootID, relPathHint string, allowRetry bool, queueRetryable bool, forceEntries bool, expectedRootSeq int64) error {
+	defer d.beginActivity("syncing")()
 	root, err := d.stateDB.RootByID(rootID)
 	if err != nil {
 		return err
@@ -1956,7 +1970,9 @@ func (d *Daemon) rescanRootHintWithRetry(ctx context.Context, rootID, relPathHin
 		return nil
 	}
 	subtreeHint := normalizeRescanHint(relPathHint)
+	finishScan := d.beginActivity("scanning")
 	scan, err := scanner.ScanSubtree(root.TargetAbsPath, subtreeHint)
+	finishScan()
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -2086,7 +2102,9 @@ func (d *Daemon) rescanRootHintWithRetry(ctx context.Context, rootID, relPathHin
 		if suppressEntry {
 			continue
 		}
+		finishUpload := d.beginActivity("uploading")
 		up, err := uploader.UploadFile(ctx, d.conn, d.keys.BlobKey, d.cfg.WorkspaceID, rootID, pathID, item.RelPath, item.AbsPath, item.Mode, item.MTimeNS)
+		finishUpload()
 		if err != nil {
 			if queueRetryable && isRetryableSyncError(err) {
 				return d.queuePendingRootRescan(rootID, err)

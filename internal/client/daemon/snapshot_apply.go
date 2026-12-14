@@ -22,6 +22,7 @@ import (
 )
 
 func (d *Daemon) applySnapshot(ctx context.Context, root state.Root, objectID string, baseSeq int64, stageOnly bool) error {
+	defer d.beginActivity("downloading")()
 	maxSnapshotBlobSize, err := commoncrypto.EncryptedSize(protocol.MaxSnapshotPlainSize)
 	if err != nil {
 		return err

@@ -40,6 +40,7 @@ var commands = map[string]commandFunc{
 	"add":        addCommand,
 	"rm":         removeCommand,
 	"status":     statusCommand,
+	"panel":      panelCommand,
 	"service":    serviceCommand,
 	"uninstall":  uninstallCommand,
 }
@@ -220,7 +221,20 @@ func serviceCommand(paths commoncfg.ClientPaths, args []string) error {
 	return daemon.RefreshUserService(paths)
 }
 
-func statusCommand(paths commoncfg.ClientPaths, _ []string) error {
+func statusCommand(paths commoncfg.ClientPaths, args []string) error {
+	if len(args) == 1 && args[0] == "--watch" {
+		return watchStatus(context.Background(), os.Stdout, 500*time.Millisecond, func(ctx context.Context) protocol.WorkspaceStatus {
+			var status protocol.WorkspaceStatus
+			if err := agentrpc.CallContext(ctx, paths.SocketFile, "status", nil, &status); err != nil {
+				return protocol.WorkspaceStatus{Connection: "daemon_unavailable", LastErrorKind: protocol.IssueSocket, LastError: err.Error()}
+			}
+			addExecutableWarning(&status)
+			return status
+		})
+	}
+	if len(args) != 0 {
+		return errors.New("usage: syna status [--watch]")
+	}
 	socket, err := ensureSocket(paths)
 	if err != nil {
 		return err
@@ -229,6 +243,13 @@ func statusCommand(paths commoncfg.ClientPaths, _ []string) error {
 	if err := agentrpc.Call(socket, "status", nil, &status); err != nil {
 		return err
 	}
+	addExecutableWarning(&status)
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(status)
+}
+
+func addExecutableWarning(status *protocol.WorkspaceStatus) {
 	executableID, idErr := buildinfo.ExecutableID()
 	if idErr != nil {
 		status.Warnings = append(status.Warnings, "could not identify CLI executable: "+idErr.Error())
@@ -241,9 +262,6 @@ func statusCommand(paths commoncfg.ClientPaths, _ []string) error {
 		}
 		status.Warnings = append(status.Warnings, fmt.Sprintf("running daemon executable (%s) differs from CLI (%s); run `syna service refresh` to restart using this binary", running, buildinfo.String()))
 	}
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	return enc.Encode(status)
 }
 
 func uninstallCommand(paths commoncfg.ClientPaths, args []string) error {
@@ -290,6 +308,8 @@ func usage() {
   syna add <path>            add a file or directory under $HOME to sync
   syna rm <path>             stop syncing a previously added path
   syna status                print workspace, connection, warning, and root status
+  syna status --watch        passively stream local status changes as JSON lines
+  syna panel install         install the Omarchy status panel
   syna service refresh       refresh the service and restart using this binary
   syna uninstall             remove Syna config, state, daemon, service, and binary
   syna version               print the client version
