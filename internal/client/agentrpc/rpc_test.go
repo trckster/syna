@@ -112,7 +112,7 @@ func TestCallContextTimesOutUnresponsiveDaemon(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	defer func() { _ = listener.Close() }()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -120,7 +120,7 @@ func TestCallContextTimesOutUnresponsiveDaemon(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		_, _ = io.Copy(io.Discard, conn)
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)

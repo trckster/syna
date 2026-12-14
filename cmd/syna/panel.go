@@ -16,7 +16,7 @@ func panelCommand(paths commoncfg.ClientPaths, args []string) error {
 		return errors.New("usage: syna panel install")
 	}
 	if _, err := exec.LookPath("omarchy"); err != nil {
-		return errors.New("Omarchy shell is required for the Syna panel")
+		return errors.New("the Omarchy shell is required for the Syna panel")
 	}
 	executable, err := os.Executable()
 	if err != nil {
