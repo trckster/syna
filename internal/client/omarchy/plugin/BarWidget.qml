@@ -13,6 +13,8 @@ BarWidget {
 
   property var snapshot: null
   property bool popupOpen: false
+  property bool initialized: false
+  readonly property string binary: String(setting("binary", ""))
   readonly property bool monitoring: setting("enabled", true)
   readonly property string syncPhase: monitoring ? Status.phase(snapshot) : "disabled"
   readonly property string summary: strings.t(syncPhase)
@@ -21,13 +23,23 @@ BarWidget {
   readonly property var paths: Status.roots(snapshot)
 
   function close() { popupOpen = false }
+  function restartWatcher() {
+    watcher.running = false
+    snapshot = null
+    Qt.callLater(function() { watcher.running = root.monitoring && root.binary.length > 0 })
+  }
+  Component.onCompleted: {
+    initialized = true
+    restartWatcher()
+  }
+  onBinaryChanged: if (initialized) restartWatcher()
+  onMonitoringChanged: if (initialized) restartWatcher()
 
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   Process {
     id: watcher
-    command: [String(root.setting("binary", "syna")), "status", "--watch"]
-    running: root.monitoring
+    command: [root.binary, "status", "--watch"]
     stdout: SplitParser {
       onRead: function(data) {
         try {
@@ -43,14 +55,9 @@ BarWidget {
 
   Timer {
     interval: 5000
-    running: root.monitoring && !watcher.running
+    running: root.monitoring && root.binary.length > 0 && !watcher.running
     repeat: true
     onTriggered: watcher.running = true
-  }
-
-  onMonitoringChanged: {
-    watcher.running = monitoring
-    if (!monitoring) snapshot = null
   }
 
   WidgetButton {

@@ -32,7 +32,8 @@ func panelCommand(paths commoncfg.ClientPaths, args []string) error {
 	}
 	for _, command := range [][]string{
 		{"plugin", "validate", dir},
-		{"bar", "set", "syna.status", "binary", executable, "--section", "right"},
+		{"bar", "put", "syna.status", "--section", "right"},
+		{"bar", "set", "syna.status", "binary", executable},
 	} {
 		cmd := exec.Command("omarchy", command...)
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
