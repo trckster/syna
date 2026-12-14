@@ -1,11 +1,14 @@
 package agentrpc
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCallWithProgressStreamsUpdatesBeforeFinalResponse(t *testing.T) {
@@ -101,4 +104,29 @@ func TestCallReportsClosedConnectionClearly(t *testing.T) {
 	if !strings.Contains(err.Error(), "daemon closed the connection before sending a response") {
 		t.Fatalf("unexpected error: %v", err)
 	}
+}
+
+func TestCallContextTimesOutUnresponsiveDaemon(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "hung.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := CallContext(ctx, socket, "status", nil, nil); err == nil {
+		t.Fatal("hung daemon did not time out")
+	}
+	<-done
 }

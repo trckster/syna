@@ -109,7 +109,9 @@ func (d *Daemon) resolveFileConflictForIncarnation(ctx context.Context, root sta
 		if existing, ok := entries[conflictRelPath]; ok {
 			baseSeq = existing.CurrentSeq
 		}
+		finishUpload := d.beginActivity("uploading")
 		up, err := uploader.UploadFile(ctx, d.conn, d.keys.BlobKey, d.cfg.WorkspaceID, root.RootID, conflictPathID, conflictRelPath, conflictAbsPath, item.Mode, item.MTimeNS)
+		finishUpload()
 		if err != nil {
 			return err
 		}
@@ -180,7 +182,9 @@ func (d *Daemon) restoreNewerLocalEdit(ctx context.Context, root state.Root, ite
 		return false, err
 	}
 	pathID := commoncrypto.PathID(d.keys, root.RootID, item.RelPath)
+	finishUpload := d.beginActivity("uploading")
 	up, err := uploader.UploadFile(ctx, d.conn, d.keys.BlobKey, d.cfg.WorkspaceID, root.RootID, pathID, item.RelPath, item.AbsPath, item.Mode, item.MTimeNS)
+	finishUpload()
 	if err != nil {
 		return false, err
 	}

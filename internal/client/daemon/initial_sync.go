@@ -98,6 +98,7 @@ func (d *Daemon) submitInitialDir(ctx context.Context, sync *initialRootSync, ro
 }
 
 func (d *Daemon) submitInitialFile(ctx context.Context, sync *initialRootSync, rootID, pathID string, rootCreatedSeq int64, item scanner.Entry, homeRelPath string, progress AddProgressFunc, progressState *addProgressState) error {
+	defer d.beginActivity("uploading")()
 	progressPath := displaySyncPath(homeRelPath, item.RelPath)
 	up, err := uploader.UploadFileWithProgress(ctx, d.conn, d.keys.BlobKey, d.cfg.WorkspaceID, rootID, pathID, item.RelPath, item.AbsPath, item.Mode, item.MTimeNS, func(upload uploader.Progress) {
 		progressState.DoneBytes += upload.PlainBytes
@@ -159,6 +160,7 @@ func (d *Daemon) submitInitialFile(ctx context.Context, sync *initialRootSync, r
 }
 
 func (d *Daemon) publishInitialSnapshot(ctx context.Context, rootID string, sync *initialRootSync) error {
+	defer d.beginActivity("uploading")()
 	if len(sync.Entries) == 0 {
 		return nil
 	}

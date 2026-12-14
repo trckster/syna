@@ -561,6 +561,14 @@ func TestIntegrationAddRootRecoversPeerDirectoryHeadRace(t *testing.T) {
 	setHome(t, home1)
 	peerSubmittedDirs := false
 	err = first.AddRootWithProgress(context.Background(), rootDir1, func(progress AddProgress) {
+		status, statusErr := first.Status()
+		if statusErr != nil || status.Activity == nil || status.Activity.Syncing == 0 {
+			t.Fatalf("status during add: %+v, %v", status, statusErr)
+		}
+		if progress.Message == "uploading file" && status.Activity.Uploading == 0 {
+			t.Fatalf("upload not visible during transfer: %+v", status.Activity)
+		}
+
 		if peerSubmittedDirs || progress.Stage != "syncing" || progress.Message != "synced file" {
 			return
 		}
@@ -2440,6 +2448,17 @@ func TestIntegrationConcurrentEditConflictCopy(t *testing.T) {
 	if err := first.rescanRootHint(context.Background(), root.RootID, "note.txt"); err != nil {
 		t.Fatalf("first rescanRootHint: %v", err)
 	}
+	uploadCount := 0
+	second.conn.HTTPClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPut && strings.HasPrefix(req.URL.Path, "/v1/objects/") {
+			uploadCount++
+			status, err := second.Status()
+			if err != nil || status.Activity == nil || status.Activity.Uploading == 0 {
+				t.Errorf("upload %d invisible during conflict recovery: %+v, %v", uploadCount, status, err)
+			}
+		}
+		return http.DefaultTransport.RoundTrip(req)
+	})
 	if err := second.rescanRootHint(context.Background(), root.RootID, "note.txt"); err != nil {
 		t.Fatalf("second rescanRootHint: %v", err)
 	}
@@ -2447,6 +2466,9 @@ func TestIntegrationConcurrentEditConflictCopy(t *testing.T) {
 		t.Fatalf("first bootstrapOrCatchUp: %v", err)
 	}
 
+	if uploadCount < 2 {
+		t.Fatalf("expected original and conflict uploads, got %d", uploadCount)
+	}
 	matches, err := filepath.Glob(filepath.Join(home2, "notes", "note.syna-conflict-*"))
 	if err != nil {
 		t.Fatalf("Glob(second): %v", err)

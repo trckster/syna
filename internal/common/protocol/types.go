@@ -223,7 +223,15 @@ type SnapshotPayload struct {
 	Entries     []SnapshotEntry `json:"entries"`
 }
 
+type SyncActivity struct {
+	Syncing     int `json:"syncing"`
+	Scanning    int `json:"scanning"`
+	Uploading   int `json:"uploading"`
+	Downloading int `json:"downloading"`
+}
+
 type WorkspaceStatus struct {
+	Activity           *SyncActivity   `json:"activity,omitempty"`
 	DaemonExecutableID string          `json:"daemon_executable_id,omitempty"`
 	DaemonVersion      string          `json:"daemon_version,omitempty"`
 	ServerURL          string          `json:"server_url,omitempty"`
