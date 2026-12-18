@@ -32,6 +32,12 @@ type Change struct {
 type Manager struct {
 	watcher  *fsnotify.Watcher
 	onChange func(Change)
+	// watchMu is held across every operation that adds or removes watches:
+	// AddRoot, RemoveRoot, handling one event, and a resync. Each checks the
+	// tracking below, changes the watches and updates the tracking, so two
+	// interleaved operations could leave a path tracked whose watch the
+	// other removed. The helpers they call expect it to be held.
+	watchMu  sync.Mutex
 	mu       sync.Mutex
 	rootDirs map[string]string
 	// fileRoots holds the roots that are files, watched through their parent.
@@ -50,7 +56,6 @@ type Manager struct {
 	watchErrs   chan struct{}
 }
 
-// fileID identifies a directory by device and inode number.
 type fileID struct {
 	dev uint64
 	ino uint64
@@ -87,6 +92,8 @@ func (m *Manager) Close() error {
 }
 
 func (m *Manager) AddRoot(rootID, absPath string) error {
+	m.watchMu.Lock()
+	defer m.watchMu.Unlock()
 	absPath = filepath.Clean(absPath)
 	info, err := os.Stat(absPath)
 	if err != nil {
@@ -99,13 +106,13 @@ func (m *Manager) AddRoot(rootID, absPath string) error {
 	if !info.IsDir() {
 		parent := filepath.Dir(absPath)
 		if err := m.addDir(rootID, parent, false); err != nil {
-			m.RemoveRoot(rootID)
+			m.removeRoot(rootID)
 			return err
 		}
 		return nil
 	}
 	if err := m.addDirTree(rootID, absPath); err != nil {
-		m.RemoveRoot(rootID)
+		m.removeRoot(rootID)
 		return err
 	}
 	return nil
@@ -268,7 +275,11 @@ func (m *Manager) unlinkDirLocked(dir string) {
 		if parent == dir {
 			return
 		}
-		delete(m.dirChildren[parent], dir)
+		children := m.dirChildren[parent]
+		delete(children, dir)
+		if len(children) == 0 {
+			delete(m.dirChildren, parent)
+		}
 		dir = parent
 	}
 }
@@ -346,6 +357,12 @@ func (m *Manager) rootsInside(path string, skip []string) map[string]string {
 }
 
 func (m *Manager) RemoveRoot(rootID string) {
+	m.watchMu.Lock()
+	defer m.watchMu.Unlock()
+	m.removeRoot(rootID)
+}
+
+func (m *Manager) removeRoot(rootID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.rootDirs, rootID)
@@ -367,6 +384,8 @@ func (m *Manager) RemoveRoot(rootID string) {
 // removal queues an IN_IGNORED event, and mass removals on a large tree would
 // overflow the inotify queue again.
 func (m *Manager) resyncWatches() {
+	m.watchMu.Lock()
+	defer m.watchMu.Unlock()
 	m.mu.Lock()
 	roots := maps.Clone(m.rootDirs)
 	tracked := slices.Collect(maps.Keys(m.dirRoots))
@@ -399,6 +418,7 @@ func (m *Manager) loop() {
 			if isInternalStagingPath(ev.Name) && !m.isExactRoot(ev.Name) {
 				continue
 			}
+			m.watchMu.Lock()
 			rootIDs := m.rootsForEvent(ev.Name)
 			// Roots inside a directory that appears, disappears or moves go
 			// with it, though nothing inside them reports the change.
@@ -415,6 +435,7 @@ func (m *Manager) loop() {
 				// path was refilled, such as a root replaced in place.
 				m.watchDir(ev.Name, rootIDs, inside)
 			}
+			m.watchMu.Unlock()
 			var changes []Change
 			for _, rootID := range rootIDs {
 				changes = append(changes, Change{RootID: rootID, RelPathHint: m.relHint(rootID, ev.Name)})

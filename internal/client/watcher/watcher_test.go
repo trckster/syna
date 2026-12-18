@@ -290,6 +290,7 @@ func TestManagerWatchesDirectoryRecreatedAtSamePath(t *testing.T) {
 	}
 	waitForChange(t, changes, "dir")
 	waitForWatchedDirs(t, m, root, []string{"."})
+	checkDirIndex(t, m)
 	if err := os.Mkdir(filepath.Join(root, "dir"), 0o755); err != nil {
 		t.Fatalf("Mkdir: %v", err)
 	}
@@ -420,6 +421,81 @@ func TestManagerWatchesFileRootInRecreatedDirectory(t *testing.T) {
 	}
 	mustWriteWatcherFile(t, config, "restored")
 	waitForRootChange(t, changes, "root-config", "")
+	checkDirIndex(t, m)
+}
+
+func TestManagerKeepsWatchesConsistentWithConcurrentAddRoot(t *testing.T) {
+	root := t.TempDir()
+	away := t.TempDir()
+	const subdirs = 200
+	want := []string{".", "tree"}
+	for i := 0; i < subdirs; i++ {
+		want = append(want, fmt.Sprintf("tree/d%03d", i))
+	}
+	makeTree := func() {
+		for _, rel := range want[2:] {
+			if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+				t.Fatalf("MkdirAll: %v", err)
+			}
+		}
+	}
+	makeTree()
+	changes := make(chan Change, 1<<14)
+	m, err := New(func(change Change) {
+		select {
+		case changes <- change:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	if err := m.AddRoot("root-1", root); err != nil {
+		t.Fatalf("AddRoot: %v", err)
+	}
+
+	// The daemon re-adds a root after every rescan, on its own goroutine,
+	// while the loop drops and adds watches for the tree being replaced.
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = m.AddRoot("root-1", root)
+			}
+		}
+	}()
+	for i := 0; i < 100; i++ {
+		if err := os.Rename(filepath.Join(root, "tree"), filepath.Join(away, fmt.Sprintf("tree%d", i))); err != nil {
+			t.Fatalf("Rename: %v", err)
+		}
+		makeTree()
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(stop)
+	<-done
+	if err := m.AddRoot("root-1", root); err != nil {
+		t.Fatalf("AddRoot: %v", err)
+	}
+
+	waitForWatchedDirs(t, m, root, want)
+	// The churn can fill the channel, which drops changes; empty it first.
+	for quiet := time.After(200 * time.Millisecond); ; {
+		select {
+		case <-changes:
+			quiet = time.After(200 * time.Millisecond)
+			continue
+		case <-quiet:
+		}
+		break
+	}
+	mustWriteWatcherFile(t, filepath.Join(root, "tree", "d123", "probe.txt"), "probe")
+	waitForChange(t, changes, "tree/d123/probe.txt")
 	checkDirIndex(t, m)
 }
 
