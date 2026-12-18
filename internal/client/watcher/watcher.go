@@ -32,11 +32,12 @@ type Change struct {
 type Manager struct {
 	watcher  *fsnotify.Watcher
 	onChange func(Change)
-	// watchMu is held across every operation that adds or removes watches:
-	// AddRoot, RemoveRoot, handling one event, and a resync. Each checks the
-	// tracking below, changes the watches and updates the tracking, so two
-	// interleaved operations could leave a path tracked whose watch the
-	// other removed. The helpers they call expect it to be held.
+	// watchMu serializes changes to the watches. Each change checks the
+	// tracking below, adds or removes watches and updates the tracking, and
+	// two interleaved changes could leave a path tracked whose watch the
+	// other removed. The loop holds it while handling an event and while
+	// resyncing, AddRoot for each directory it adds, and RemoveRoot. The
+	// helpers they call expect it to be held.
 	watchMu  sync.Mutex
 	mu       sync.Mutex
 	rootDirs map[string]string
@@ -92,8 +93,6 @@ func (m *Manager) Close() error {
 }
 
 func (m *Manager) AddRoot(rootID, absPath string) error {
-	m.watchMu.Lock()
-	defer m.watchMu.Unlock()
 	absPath = filepath.Clean(absPath)
 	info, err := os.Stat(absPath)
 	if err != nil {
@@ -104,20 +103,22 @@ func (m *Manager) AddRoot(rootID, absPath string) error {
 	m.fileRoots[rootID] = !info.IsDir()
 	m.mu.Unlock()
 	if !info.IsDir() {
-		parent := filepath.Dir(absPath)
-		if err := m.addDir(rootID, parent, false); err != nil {
-			m.removeRoot(rootID)
-			return err
-		}
-		return nil
+		m.watchMu.Lock()
+		err = m.addDir(rootID, filepath.Dir(absPath), false)
+		m.watchMu.Unlock()
+	} else {
+		err = m.addDirTree(rootID, absPath)
 	}
-	if err := m.addDirTree(rootID, absPath); err != nil {
-		m.removeRoot(rootID)
+	if err != nil {
+		m.RemoveRoot(rootID)
 		return err
 	}
 	return nil
 }
 
+// addDirTree takes watchMu for each directory rather than for the whole
+// walk, which on a large root would hold up the event loop. That is safe
+// because it only adds watches, never drops ones it did not see.
 func (m *Manager) addDirTree(rootID, absPath string) error {
 	return filepath.WalkDir(absPath, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -126,10 +127,9 @@ func (m *Manager) addDirTree(rootID, absPath string) error {
 		if !d.IsDir() {
 			return nil
 		}
-		if err := m.addDir(rootID, path, false); err != nil {
-			return err
-		}
-		return nil
+		m.watchMu.Lock()
+		defer m.watchMu.Unlock()
+		return m.addDir(rootID, path, false)
 	})
 }
 
@@ -369,10 +369,6 @@ func (m *Manager) rootsInside(path string, skip []string) map[string]string {
 func (m *Manager) RemoveRoot(rootID string) {
 	m.watchMu.Lock()
 	defer m.watchMu.Unlock()
-	m.removeRoot(rootID)
-}
-
-func (m *Manager) removeRoot(rootID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.rootDirs, rootID)
