@@ -314,9 +314,8 @@ func (m *Manager) removeWatches(dirs []string) {
 }
 
 // watchDir watches path and its subdirectories if path is now a directory,
-// for the roots containing it and for any root inside it.
-func (m *Manager) watchDir(path string, rootIDs []string) {
-	inside := m.rootsInside(path, rootIDs)
+// for the roots containing it (rootIDs) and the roots inside it (inside).
+func (m *Manager) watchDir(path string, rootIDs []string, inside map[string]string) {
 	if len(rootIDs) == 0 && len(inside) == 0 {
 		return
 	}
@@ -332,8 +331,7 @@ func (m *Manager) watchDir(path string, rootIDs []string) {
 	}
 }
 
-// rootsInside returns the roots at or below path, other than skip. Watches
-// for them may have been dropped with the directory previously at path.
+// rootsInside returns the roots at or below path, other than skip.
 func (m *Manager) rootsInside(path string, skip []string) map[string]string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -400,6 +398,12 @@ func (m *Manager) loop() {
 				continue
 			}
 			rootIDs := m.rootsForEvent(ev.Name)
+			// Roots inside a directory that appears, disappears or moves go
+			// with it, though nothing inside them reports the change.
+			var inside map[string]string
+			if ev.Op&(fsnotify.Create|fsnotify.Remove|fsnotify.Rename) != 0 {
+				inside = m.rootsInside(ev.Name, rootIDs)
+			}
 			if ev.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
 				m.forgetDirTree(ev.Name)
 			}
@@ -407,7 +411,7 @@ func (m *Manager) loop() {
 				// A directory now at this path needs watches. That also
 				// restores a watch fsnotify dropped on IN_MOVE_SELF when the
 				// path was refilled, such as a root replaced in place.
-				m.watchDir(ev.Name, rootIDs)
+				m.watchDir(ev.Name, rootIDs, inside)
 			}
 			var changes []Change
 			for _, rootID := range rootIDs {
@@ -415,6 +419,9 @@ func (m *Manager) loop() {
 			}
 			if len(changes) == 0 && ev.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
 				changes = m.changesForMissingPath(ev.Name)
+			}
+			for rootID := range inside {
+				changes = append(changes, Change{RootID: rootID})
 			}
 			for _, change := range changes {
 				m.onChange(change)

@@ -360,6 +360,37 @@ func TestManagerWatchesRootMovedIntoAnotherRoot(t *testing.T) {
 	checkDirIndex(t, m)
 }
 
+func TestManagerRescansRootsInsideSwappedAncestor(t *testing.T) {
+	parent := t.TempDir()
+	file := filepath.Join(parent, "file.txt")
+	notes := filepath.Join(parent, "Docs", "Notes")
+	mustWriteWatcherFile(t, file, "file")
+	mustWriteWatcherFile(t, filepath.Join(notes, "old.txt"), "old")
+	mustWriteWatcherFile(t, filepath.Join(parent, "Docs.new", "Notes", "new.txt"), "new")
+	changes := make(chan Change, 64)
+	m := newTestManager(t, changes)
+	// The file root watches parent, so it reports Docs being swapped, while
+	// no root contains Docs itself.
+	if err := m.AddRoot("root-file", file); err != nil {
+		t.Fatalf("AddRoot(file): %v", err)
+	}
+	if err := m.AddRoot("root-notes", notes); err != nil {
+		t.Fatalf("AddRoot(notes): %v", err)
+	}
+
+	for _, step := range [][2]string{{"Docs", "Docs.old"}, {"Docs.new", "Docs"}} {
+		if err := os.Rename(filepath.Join(parent, step[0]), filepath.Join(parent, step[1])); err != nil {
+			t.Fatalf("Rename(%s -> %s): %v", step[0], step[1], err)
+		}
+	}
+	waitForRootChange(t, changes, "root-notes", "")
+	waitForWatchedDirs(t, m, notes, []string{"."})
+
+	mustWriteWatcherFile(t, filepath.Join(notes, "new.txt"), "edited")
+	waitForRootChange(t, changes, "root-notes", "new.txt")
+	checkDirIndex(t, m)
+}
+
 func TestManagerWatchErrorRestoresLostWatches(t *testing.T) {
 	root := t.TempDir()
 	mustWriteWatcherFile(t, filepath.Join(root, "dir", "file.txt"), "file")
