@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -33,7 +34,9 @@ type Manager struct {
 	onChange func(Change)
 	mu       sync.Mutex
 	rootDirs map[string]string
-	dirRoots map[string]map[string]struct{}
+	// fileRoots holds the roots that are files, watched through their parent.
+	fileRoots map[string]bool
+	dirRoots  map[string]map[string]struct{}
 	// inotify keys watches by inode, and fsnotify keeps reporting a watch
 	// under the path it was first added with. Tracking which directory each
 	// watched path was added for lets addDir notice when a directory moved
@@ -44,8 +47,18 @@ type Manager struct {
 	// any unwatched ancestors, so a subtree can be forgotten without
 	// scanning every watched directory.
 	dirChildren map[string]map[string]struct{}
-	// watchErrs carries watch errors from drainErrors to loop.
-	watchErrs chan struct{}
+	watchErrs   chan struct{}
+}
+
+// fileID identifies a directory by device and inode number.
+type fileID struct {
+	dev uint64
+	ino uint64
+}
+
+func fileIDOf(info os.FileInfo) fileID {
+	st := info.Sys().(*syscall.Stat_t)
+	return fileID{dev: uint64(st.Dev), ino: st.Ino}
 }
 
 func New(onChange func(Change)) (*Manager, error) {
@@ -57,6 +70,7 @@ func New(onChange func(Change)) (*Manager, error) {
 		watcher:     w,
 		onChange:    onChange,
 		rootDirs:    make(map[string]string),
+		fileRoots:   make(map[string]bool),
 		dirRoots:    make(map[string]map[string]struct{}),
 		dirIDs:      make(map[string]fileID),
 		idDirs:      make(map[fileID]string),
@@ -80,6 +94,7 @@ func (m *Manager) AddRoot(rootID, absPath string) error {
 	}
 	m.mu.Lock()
 	m.rootDirs[rootID] = absPath
+	m.fileRoots[rootID] = !info.IsDir()
 	m.mu.Unlock()
 	if !info.IsDir() {
 		parent := filepath.Dir(absPath)
@@ -115,27 +130,19 @@ func (m *Manager) addDirTree(rootID, absPath string) error {
 // that vanish or cannot be watched instead of giving up on the rest of the
 // tree. It records each watched directory in seen when seen is not nil.
 func (m *Manager) rewatchRoot(rootID, rootPath string, seen map[string]bool, refresh bool) {
-	info, err := os.Stat(rootPath)
-	if err == nil && info.IsDir() {
+	m.mu.Lock()
+	fileRoot := m.fileRoots[rootID]
+	m.mu.Unlock()
+	if !fileRoot {
 		m.rewatchTree(rootID, rootPath, seen, refresh)
 		return
 	}
-	// A file root is watched through its parent, which must stay watched
-	// while the file is missing to report it coming back.
+	// The parent must be watched even while the file is missing, to report
+	// the file coming back.
 	parent := filepath.Dir(rootPath)
-	if err != nil && !m.tracksDir(parent, rootID) {
-		return
-	}
 	if m.addDir(rootID, parent, refresh) == nil && seen != nil {
 		seen[parent] = true
 	}
-}
-
-func (m *Manager) tracksDir(dir, rootID string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	_, ok := m.dirRoots[dir][rootID]
-	return ok
 }
 
 // rewatchTree is the lenient counterpart of addDirTree; see rewatchRoot.
@@ -165,9 +172,9 @@ func (m *Manager) addDir(rootID, dir string, refresh bool) error {
 	if err != nil {
 		return err
 	}
-	id, hasID := fileIDOf(info)
+	id := fileIDOf(info)
 	m.mu.Lock()
-	if roots := m.dirRoots[dir]; roots != nil && (!hasID || m.dirIDs[dir] == id) {
+	if roots := m.dirRoots[dir]; roots != nil && m.dirIDs[dir] == id {
 		roots[rootID] = struct{}{}
 		m.mu.Unlock()
 		if refresh {
@@ -182,7 +189,7 @@ func (m *Manager) addDir(rootID, dir string, refresh bool) error {
 	if m.dirRoots[dir] != nil {
 		stale = append(stale, m.forgetDirLocked(dir))
 	}
-	if prev, ok := m.idDirs[id]; hasID && ok && prev != dir {
+	if prev, ok := m.idDirs[id]; ok && prev != dir {
 		stale = append(stale, m.forgetDirTreeLocked(prev)...)
 		// Removing the stale watch also suppresses fsnotify's Rename for
 		// prev. Nothing else reports it when prev is a root, whose parent
@@ -207,10 +214,8 @@ func (m *Manager) addDir(rootID, dir string, refresh bool) error {
 		m.linkDirLocked(dir)
 	}
 	m.dirRoots[dir][rootID] = struct{}{}
-	if hasID {
-		m.dirIDs[dir] = id
-		m.idDirs[id] = dir
-	}
+	m.dirIDs[dir] = id
+	m.idDirs[id] = dir
 	m.mu.Unlock()
 	return nil
 }
@@ -224,8 +229,7 @@ func (m *Manager) addWatch(dir string) error {
 	return nil
 }
 
-// forgetDirLocked drops the bookkeeping for a watched directory path and
-// returns the path so the caller can remove its watch outside the lock.
+// forgetDirLocked returns dir for the caller to remove its watch.
 func (m *Manager) forgetDirLocked(dir string) string {
 	delete(m.dirRoots, dir)
 	if id, ok := m.dirIDs[dir]; ok {
@@ -238,8 +242,6 @@ func (m *Manager) forgetDirLocked(dir string) string {
 	return dir
 }
 
-// linkDirLocked adds dir under its parent in dirChildren, and the parent
-// under its own parent, until it reaches a link that already exists.
 func (m *Manager) linkDirLocked(dir string) {
 	for {
 		parent := filepath.Dir(dir)
@@ -259,8 +261,6 @@ func (m *Manager) linkDirLocked(dir string) {
 	}
 }
 
-// unlinkDirLocked removes dir from dirChildren once nothing at or below it
-// is watched, and then each ancestor left with nothing watched below it.
 func (m *Manager) unlinkDirLocked(dir string) {
 	for len(m.dirChildren[dir]) == 0 && m.dirRoots[dir] == nil {
 		delete(m.dirChildren, dir)
@@ -273,8 +273,6 @@ func (m *Manager) unlinkDirLocked(dir string) {
 	}
 }
 
-// forgetDirTreeLocked forgets path and every watched directory below it and
-// returns their paths so the caller can remove the watches.
 func (m *Manager) forgetDirTreeLocked(path string) []string {
 	var subtree []string
 	pending := []string{path}
@@ -335,7 +333,6 @@ func (m *Manager) watchDir(path string, rootIDs []string, inside map[string]stri
 	}
 }
 
-// rootsInside returns the roots at or below path, other than skip.
 func (m *Manager) rootsInside(path string, skip []string) map[string]string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -352,6 +349,7 @@ func (m *Manager) RemoveRoot(rootID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.rootDirs, rootID)
+	delete(m.fileRoots, rootID)
 	for dir, roots := range m.dirRoots {
 		if _, ok := roots[rootID]; ok {
 			delete(roots, rootID)

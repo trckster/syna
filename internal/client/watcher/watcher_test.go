@@ -391,6 +391,38 @@ func TestManagerRescansRootsInsideSwappedAncestor(t *testing.T) {
 	checkDirIndex(t, m)
 }
 
+func TestManagerWatchesFileRootInRecreatedDirectory(t *testing.T) {
+	base := t.TempDir()
+	config := filepath.Join(base, "app", "config.toml")
+	mustWriteWatcherFile(t, filepath.Join(base, "top.txt"), "top")
+	mustWriteWatcherFile(t, config, "config")
+	changes := make(chan Change, 64)
+	m := newTestManager(t, changes)
+	// The top file root watches base, which reports app being recreated.
+	if err := m.AddRoot("root-top", filepath.Join(base, "top.txt")); err != nil {
+		t.Fatalf("AddRoot(top): %v", err)
+	}
+	if err := m.AddRoot("root-config", config); err != nil {
+		t.Fatalf("AddRoot(config): %v", err)
+	}
+
+	if err := os.RemoveAll(filepath.Join(base, "app")); err != nil {
+		t.Fatalf("RemoveAll: %v", err)
+	}
+	waitForRootChange(t, changes, "root-config", "")
+	if err := os.Mkdir(filepath.Join(base, "app"), 0o755); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	// The file only comes back once the recreated directory is handled.
+	waitForTrackedDir(t, m, filepath.Join(base, "app"))
+	for len(changes) > 0 {
+		<-changes
+	}
+	mustWriteWatcherFile(t, config, "restored")
+	waitForRootChange(t, changes, "root-config", "")
+	checkDirIndex(t, m)
+}
+
 func TestManagerWatchErrorRestoresLostWatches(t *testing.T) {
 	root := t.TempDir()
 	mustWriteWatcherFile(t, filepath.Join(root, "dir", "file.txt"), "file")
@@ -591,7 +623,7 @@ func waitForTrackedDir(t *testing.T, m *Manager, dir string) {
 	deadline := time.Now().Add(3 * time.Second)
 	for !trackedDir(m, dir) {
 		if time.Now().After(deadline) {
-			t.Fatalf("watcher stalled: %s never got a watch", dir)
+			t.Fatalf("%s never got a watch", dir)
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -649,7 +681,7 @@ func watchedDirsUnder(m *Manager, root string) (tracked, watched map[string]bool
 		if err != nil {
 			continue
 		}
-		if id, ok := fileIDOf(info); ok && m.dirIDs[dir] != id {
+		if m.dirIDs[dir] != fileIDOf(info) {
 			continue
 		}
 		tracked[dir] = true
