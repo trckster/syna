@@ -239,3 +239,207 @@ func TestManagerWatchErrorTriggersFullRescanOfAllRoots(t *testing.T) {
 		"root-b": "",
 	})
 }
+
+func TestManagerKeepsWatchingRenamedDirectory(t *testing.T) {
+	root := t.TempDir()
+	mustWriteWatcherFile(t, filepath.Join(root, "old", "file.txt"), "file")
+	mustWriteWatcherFile(t, filepath.Join(root, "old", "nested", "deep.txt"), "deep")
+	changes := make(chan Change, 64)
+	m := newTestManager(t, changes)
+	if err := m.AddRoot("root-1", root); err != nil {
+		t.Fatalf("AddRoot: %v", err)
+	}
+
+	if err := os.Rename(filepath.Join(root, "old"), filepath.Join(root, "new")); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	waitForChange(t, changes, "new")
+	waitForWatchedDirs(t, m, root, []string{".", "new", "new/nested"})
+
+	mustWriteWatcherFile(t, filepath.Join(root, "new", "file.txt"), "edited")
+	waitForChange(t, changes, "new/file.txt")
+	mustWriteWatcherFile(t, filepath.Join(root, "new", "created.txt"), "created")
+	waitForChange(t, changes, "new/created.txt")
+	mustWriteWatcherFile(t, filepath.Join(root, "new", "nested", "deep.txt"), "edited")
+	waitForChange(t, changes, "new/nested/deep.txt")
+}
+
+func TestManagerWatchesDirectoryRecreatedAtSamePath(t *testing.T) {
+	root := t.TempDir()
+	mustWriteWatcherFile(t, filepath.Join(root, "dir", "nested", "file.txt"), "file")
+	changes := make(chan Change, 64)
+	m := newTestManager(t, changes)
+	if err := m.AddRoot("root-1", root); err != nil {
+		t.Fatalf("AddRoot: %v", err)
+	}
+
+	if err := os.RemoveAll(filepath.Join(root, "dir")); err != nil {
+		t.Fatalf("RemoveAll: %v", err)
+	}
+	waitForChange(t, changes, "dir")
+	waitForWatchedDirs(t, m, root, []string{"."})
+	if err := os.Mkdir(filepath.Join(root, "dir"), 0o755); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	waitForChange(t, changes, "dir")
+	waitForWatchedDirs(t, m, root, []string{".", "dir"})
+
+	mustWriteWatcherFile(t, filepath.Join(root, "dir", "file.txt"), "created")
+	waitForChange(t, changes, "dir/file.txt")
+}
+
+func TestManagerKeepsWatchingSwappedDirectories(t *testing.T) {
+	root := t.TempDir()
+	mustWriteWatcherFile(t, filepath.Join(root, "a", "sub", "a.txt"), "a")
+	mustWriteWatcherFile(t, filepath.Join(root, "b", "sub", "b.txt"), "b")
+	changes := make(chan Change, 64)
+	m := newTestManager(t, changes)
+	if err := m.AddRoot("root-1", root); err != nil {
+		t.Fatalf("AddRoot: %v", err)
+	}
+
+	// Swap faster than the watcher drains its queue, so events for the old
+	// paths are handled after the directories already sit at their new ones.
+	for _, step := range [][2]string{{"a", "tmp"}, {"b", "a"}, {"tmp", "b"}} {
+		if err := os.Rename(filepath.Join(root, step[0]), filepath.Join(root, step[1])); err != nil {
+			t.Fatalf("Rename(%s -> %s): %v", step[0], step[1], err)
+		}
+	}
+	waitForWatchedDirs(t, m, root, []string{".", "a", "a/sub", "b", "b/sub"})
+
+	mustWriteWatcherFile(t, filepath.Join(root, "a", "sub", "b.txt"), "edited")
+	waitForChange(t, changes, "a/sub/b.txt")
+	mustWriteWatcherFile(t, filepath.Join(root, "b", "sub", "a.txt"), "edited")
+	waitForChange(t, changes, "b/sub/a.txt")
+}
+
+func TestManagerWatchesRootMovedIntoAnotherRoot(t *testing.T) {
+	parent := t.TempDir()
+	inner := filepath.Join(parent, "inner")
+	outer := filepath.Join(parent, "outer")
+	mustWriteWatcherFile(t, filepath.Join(inner, "sub", "file.txt"), "file")
+	if err := os.Mkdir(outer, 0o755); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	changes := make(chan Change, 64)
+	m := newTestManager(t, changes)
+	if err := m.AddRoot("root-inner", inner); err != nil {
+		t.Fatalf("AddRoot(inner): %v", err)
+	}
+	if err := m.AddRoot("root-outer", outer); err != nil {
+		t.Fatalf("AddRoot(outer): %v", err)
+	}
+
+	// The inner root's parent is not watched, so only the outer root reports
+	// the move; inotify still holds the inner root's watch on that inode.
+	if err := os.Rename(inner, filepath.Join(outer, "inner")); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	waitForRootChanges(t, changes, map[string]string{
+		"root-outer": "inner",
+		"root-inner": "",
+	})
+	waitForWatchedDirs(t, m, outer, []string{".", "inner", "inner/sub"})
+
+	mustWriteWatcherFile(t, filepath.Join(outer, "inner", "sub", "file.txt"), "edited")
+	waitForRootChange(t, changes, "root-outer", "inner/sub/file.txt")
+}
+
+func TestManagerWatchErrorRestoresLostWatches(t *testing.T) {
+	root := t.TempDir()
+	mustWriteWatcherFile(t, filepath.Join(root, "dir", "file.txt"), "file")
+	changes := make(chan Change, 64)
+	m := newTestManager(t, changes)
+	if err := m.AddRoot("root-1", root); err != nil {
+		t.Fatalf("AddRoot: %v", err)
+	}
+
+	// Drop the kernel watch behind the manager's back, as lost events can.
+	if err := m.watcher.Remove(filepath.Join(root, "dir")); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	m.watcher.Errors <- errors.New("simulated overflow")
+	waitForRootChange(t, changes, "root-1", "")
+
+	mustWriteWatcherFile(t, filepath.Join(root, "dir", "file.txt"), "edited")
+	waitForChange(t, changes, "dir/file.txt")
+}
+
+func newTestManager(t *testing.T, changes chan Change) *Manager {
+	t.Helper()
+	m, err := New(func(change Change) {
+		changes <- change
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	return m
+}
+
+// waitForWatchedDirs waits until the directories under root that the manager
+// tracks, and that fsnotify watches, are exactly want (relative to root), and
+// each tracked path was added for the directory now at that path.
+func waitForWatchedDirs(t *testing.T, m *Manager, root string, want []string) {
+	t.Helper()
+	wantSet := make(map[string]bool, len(want))
+	for _, rel := range want {
+		wantSet[filepath.Clean(filepath.Join(root, rel))] = true
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		tracked, watched := watchedDirsUnder(m, root)
+		if sameStringSet(tracked, wantSet) && sameStringSet(watched, wantSet) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("watched dirs under %s: tracked %v, fsnotify %v, want %v", root, tracked, watched, want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// watchedDirsUnder reports the tracked directories under root, leaving out
+// any whose recorded identity no longer matches the directory at that path,
+// and the paths fsnotify watches under root.
+func watchedDirsUnder(m *Manager, root string) (tracked, watched map[string]bool) {
+	tracked = map[string]bool{}
+	m.mu.Lock()
+	for dir := range m.dirRoots {
+		if !withinPath(root, dir) {
+			continue
+		}
+		info, err := os.Stat(dir)
+		if err != nil {
+			continue
+		}
+		if id, ok := fileIDOf(info); ok && m.dirIDs[dir] != id {
+			continue
+		}
+		tracked[dir] = true
+	}
+	m.mu.Unlock()
+	watched = map[string]bool{}
+	for _, dir := range m.watcher.WatchList() {
+		if withinPath(root, dir) {
+			watched[dir] = true
+		}
+	}
+	return tracked, watched
+}
+
+func sameStringSet(got, want map[string]bool) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for key := range want {
+		if !got[key] {
+			return false
+		}
+	}
+	return true
+}
