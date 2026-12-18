@@ -536,10 +536,12 @@ func TestManagerKeepsSiblingFileRootsWhenParentIsReplaced(t *testing.T) {
 	mustWriteWatcherFile(t, first, "x")
 	mustWriteWatcherFile(t, second, "y")
 	changes := make(chan Change, 1<<14)
-	var stall sync.Mutex
+	// The loop stalls on its first change until release is closed.
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseLoop := func() { releaseOnce.Do(func() { close(release) }) }
 	m, err := New(func(change Change) {
-		stall.Lock()
-		stall.Unlock()
+		<-release
 		select {
 		case changes <- change:
 		default:
@@ -548,7 +550,10 @@ func TestManagerKeepsSiblingFileRootsWhenParentIsReplaced(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	t.Cleanup(func() { _ = m.Close() })
+	t.Cleanup(func() {
+		releaseLoop()
+		_ = m.Close()
+	})
 	if err := m.AddRoot("root-x", first); err != nil {
 		t.Fatalf("AddRoot(x): %v", err)
 	}
@@ -559,7 +564,6 @@ func TestManagerKeepsSiblingFileRootsWhenParentIsReplaced(t *testing.T) {
 	// Stall the loop behind more events than the buffer holds, so the old
 	// watch's IN_MOVE_SELF is still unread when the daemon re-adds root-x
 	// for the replaced parent.
-	stall.Lock()
 	mustWriteWatcherFile(t, first, "x edited")
 	for i := 0; i < 2*eventBuffer; i++ {
 		mustWriteWatcherFile(t, filepath.Join(parent, fmt.Sprintf("f%04d", i)), "")
@@ -572,7 +576,7 @@ func TestManagerKeepsSiblingFileRootsWhenParentIsReplaced(t *testing.T) {
 	if err := m.AddRoot("root-x", first); err != nil {
 		t.Fatalf("AddRoot(x) again: %v", err)
 	}
-	stall.Unlock()
+	releaseLoop()
 
 	mustWriteWatcherFile(t, second, "y edited")
 	deadline := time.After(10 * time.Second)
