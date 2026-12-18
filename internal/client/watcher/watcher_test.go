@@ -2,8 +2,11 @@ package watcher
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -433,6 +436,81 @@ func TestManagerWatchErrorKeepsWatchingMissingFileRoot(t *testing.T) {
 
 	mustWriteWatcherFile(t, file, "recreated")
 	waitForRootChange(t, changes, "root-1", "")
+}
+
+func TestManagerMovingLargeTreeDoesNotOverflowEventQueue(t *testing.T) {
+	if testing.Short() {
+		t.Skip("creates a directory tree larger than the inotify queue")
+	}
+	queued := readInotifyLimit(t, "max_queued_events")
+	dirs := queued + 1024
+	if dirs > 100_000 || readInotifyLimit(t, "max_user_watches") < 2*dirs {
+		t.Skipf("inotify limits do not fit a %d-directory tree", dirs)
+	}
+	root := t.TempDir()
+	other := t.TempDir()
+	for i := 0; i < dirs; i++ {
+		dir := filepath.Join(root, "big", fmt.Sprintf("d%03d", i/256), fmt.Sprintf("e%03d", i%256))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+	}
+	changes := make(chan Change, 1024)
+	m := newTestManager(t, changes)
+	if err := m.AddRoot("root-1", root); err != nil {
+		t.Fatalf("AddRoot: %v", err)
+	}
+	if err := m.AddRoot("root-other", other); err != nil {
+		t.Fatalf("AddRoot(other): %v", err)
+	}
+
+	// Moving the tree drops a watch per directory, and each removal queues
+	// an IN_IGNORED event. An overflow would show up as a full rescan of
+	// every root, including the untouched one.
+	if err := os.Rename(filepath.Join(root, "big"), filepath.Join(root, "moved")); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	probe := filepath.Join(root, "moved", "d000", "e000", "probe.txt")
+	deadline := time.After(10 * time.Second)
+	for wrote := false; ; {
+		if !wrote {
+			if trackedDir(m, filepath.Dir(probe)) {
+				mustWriteWatcherFile(t, probe, "probe")
+				wrote = true
+			}
+		}
+		select {
+		case change := <-changes:
+			if change.RootID == "root-other" {
+				t.Fatalf("untouched root got %+v; the event queue overflowed", change)
+			}
+			if wrote && change.RelPathHint == "moved/d000/e000/probe.txt" {
+				return
+			}
+		case <-time.After(10 * time.Millisecond):
+		case <-deadline:
+			t.Fatalf("timed out waiting for the probe write (wrote=%v)", wrote)
+		}
+	}
+}
+
+func readInotifyLimit(t *testing.T, name string) int {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("/proc/sys/fs/inotify", name))
+	if err != nil {
+		t.Skipf("inotify limit %s: %v", name, err)
+	}
+	value, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatalf("parse %s: %v", name, err)
+	}
+	return value
+}
+
+func trackedDir(m *Manager, dir string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.dirRoots[dir] != nil
 }
 
 func newTestManager(t *testing.T, changes chan Change) *Manager {

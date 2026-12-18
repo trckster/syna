@@ -8,8 +8,19 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/fsnotify/fsnotify"
+)
+
+const (
+	// eventBuffer lets fsnotify's reader keep draining the kernel queue
+	// while the loop is busy, for example removing a moved tree's watches.
+	eventBuffer = 1024
+	// removeBatch bounds the IN_IGNORED events, one per removed watch, that
+	// can pile up in the kernel queue before the loop pauses so the reader
+	// can drain them. Bulk removals would otherwise overflow the queue.
+	removeBatch = 1024
 )
 
 type Change struct {
@@ -36,7 +47,7 @@ type Manager struct {
 }
 
 func New(onChange func(Change)) (*Manager, error) {
-	w, err := fsnotify.NewWatcher()
+	w, err := fsnotify.NewBufferedWatcher(eventBuffer)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +303,10 @@ func (m *Manager) forgetDirTree(path string) {
 }
 
 func (m *Manager) removeWatches(dirs []string) {
-	for _, dir := range dirs {
+	for i, dir := range dirs {
+		if i > 0 && i%removeBatch == 0 {
+			time.Sleep(time.Millisecond)
+		}
 		// The watch may already be gone: fsnotify drops it on IN_MOVE_SELF
 		// and the kernel drops it when the directory is deleted.
 		_ = m.watcher.Remove(dir)
