@@ -93,6 +93,14 @@ func TestManagerSupportsFileRootsSharingParent(t *testing.T) {
 	m.RemoveRoot("root-first")
 	mustWriteWatcherFile(t, second, "second updated")
 	waitForRootChange(t, changes, "root-second", "")
+	checkDirIndex(t, m)
+	m.RemoveRoot("root-second")
+	checkDirIndex(t, m)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.dirChildren) != 0 {
+		t.Fatalf("dirChildren after removing every root = %v", m.dirChildren)
+	}
 }
 
 func TestManagerIgnoresInternalStagingFilesButReportsRenameTarget(t *testing.T) {
@@ -262,6 +270,7 @@ func TestManagerKeepsWatchingRenamedDirectory(t *testing.T) {
 	waitForChange(t, changes, "new/created.txt")
 	mustWriteWatcherFile(t, filepath.Join(root, "new", "nested", "deep.txt"), "edited")
 	waitForChange(t, changes, "new/nested/deep.txt")
+	checkDirIndex(t, m)
 }
 
 func TestManagerWatchesDirectoryRecreatedAtSamePath(t *testing.T) {
@@ -286,6 +295,7 @@ func TestManagerWatchesDirectoryRecreatedAtSamePath(t *testing.T) {
 
 	mustWriteWatcherFile(t, filepath.Join(root, "dir", "file.txt"), "created")
 	waitForChange(t, changes, "dir/file.txt")
+	checkDirIndex(t, m)
 }
 
 func TestManagerKeepsWatchingSwappedDirectories(t *testing.T) {
@@ -311,6 +321,7 @@ func TestManagerKeepsWatchingSwappedDirectories(t *testing.T) {
 	waitForChange(t, changes, "a/sub/b.txt")
 	mustWriteWatcherFile(t, filepath.Join(root, "b", "sub", "a.txt"), "edited")
 	waitForChange(t, changes, "b/sub/a.txt")
+	checkDirIndex(t, m)
 }
 
 func TestManagerWatchesRootMovedIntoAnotherRoot(t *testing.T) {
@@ -343,6 +354,7 @@ func TestManagerWatchesRootMovedIntoAnotherRoot(t *testing.T) {
 
 	mustWriteWatcherFile(t, filepath.Join(outer, "inner", "sub", "file.txt"), "edited")
 	waitForRootChange(t, changes, "root-outer", "inner/sub/file.txt")
+	checkDirIndex(t, m)
 }
 
 func TestManagerWatchErrorRestoresLostWatches(t *testing.T) {
@@ -396,6 +408,31 @@ func TestManagerWatchErrorSkipsDirectoriesItCannotWatch(t *testing.T) {
 
 	mustWriteWatcherFile(t, filepath.Join(root, "z", "stable", "file.txt"), "edited")
 	waitForChange(t, changes, "z/stable/file.txt")
+}
+
+func TestManagerWatchErrorKeepsWatchingMissingFileRoot(t *testing.T) {
+	parent := t.TempDir()
+	file := filepath.Join(parent, "file.txt")
+	mustWriteWatcherFile(t, file, "file")
+	changes := make(chan Change, 64)
+	m := newTestManager(t, changes)
+	if err := m.AddRoot("root-1", file); err != nil {
+		t.Fatalf("AddRoot: %v", err)
+	}
+
+	if err := os.Remove(file); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	waitForRootChange(t, changes, "root-1", "")
+	m.watcher.Errors <- errors.New("simulated overflow")
+	waitForRootChange(t, changes, "root-1", "")
+	waitForWatchedDirs(t, m, parent, []string{"."})
+	for len(changes) > 0 {
+		<-changes
+	}
+
+	mustWriteWatcherFile(t, file, "recreated")
+	waitForRootChange(t, changes, "root-1", "")
 }
 
 func newTestManager(t *testing.T, changes chan Change) *Manager {
@@ -463,6 +500,30 @@ func watchedDirsUnder(m *Manager, root string) (tracked, watched map[string]bool
 		}
 	}
 	return tracked, watched
+}
+
+// checkDirIndex fails the test if dirChildren disagrees with dirRoots: every
+// watched directory must be linked from its parent, and every linked path
+// must be watched or have something watched below it.
+func checkDirIndex(t *testing.T, m *Manager) {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for dir := range m.dirRoots {
+		if _, ok := m.dirChildren[filepath.Dir(dir)][dir]; !ok {
+			t.Errorf("watched dir %s is not linked from its parent", dir)
+		}
+	}
+	for parent, children := range m.dirChildren {
+		if len(children) == 0 {
+			t.Errorf("dirChildren keeps an empty set for %s", parent)
+		}
+		for child := range children {
+			if m.dirRoots[child] == nil && len(m.dirChildren[child]) == 0 {
+				t.Errorf("dirChildren links %s with nothing watched at or below it", child)
+			}
+		}
+	}
 }
 
 func sameStringSet(got, want map[string]bool) bool {

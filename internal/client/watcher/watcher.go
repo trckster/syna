@@ -29,6 +29,10 @@ type Manager struct {
 	// or was replaced, and drop the stale watch before adding the new path.
 	dirIDs map[string]fileID
 	idDirs map[fileID]string
+	// dirChildren links each watched directory to its parent path, through
+	// any unwatched ancestors, so a subtree can be forgotten without
+	// scanning every watched directory.
+	dirChildren map[string]map[string]struct{}
 }
 
 func New(onChange func(Change)) (*Manager, error) {
@@ -37,12 +41,13 @@ func New(onChange func(Change)) (*Manager, error) {
 		return nil, err
 	}
 	m := &Manager{
-		watcher:  w,
-		onChange: onChange,
-		rootDirs: make(map[string]string),
-		dirRoots: make(map[string]map[string]struct{}),
-		dirIDs:   make(map[string]fileID),
-		idDirs:   make(map[fileID]string),
+		watcher:     w,
+		onChange:    onChange,
+		rootDirs:    make(map[string]string),
+		dirRoots:    make(map[string]map[string]struct{}),
+		dirIDs:      make(map[string]fileID),
+		idDirs:      make(map[fileID]string),
+		dirChildren: make(map[string]map[string]struct{}),
 	}
 	go m.loop()
 	return m, nil
@@ -96,17 +101,26 @@ func (m *Manager) addDirTree(rootID, absPath string) error {
 // tree. It records each watched directory in seen when seen is not nil.
 func (m *Manager) rewatchRoot(rootID, rootPath string, seen map[string]bool, refresh bool) {
 	info, err := os.Stat(rootPath)
-	if err != nil {
+	if err == nil && info.IsDir() {
+		m.rewatchTree(rootID, rootPath, seen, refresh)
 		return
 	}
-	if !info.IsDir() {
-		parent := filepath.Dir(rootPath)
-		if m.addDir(rootID, parent, refresh) == nil && seen != nil {
-			seen[parent] = true
-		}
+	// A file root is watched through its parent, which must stay watched
+	// while the file is missing to report it coming back.
+	parent := filepath.Dir(rootPath)
+	if err != nil && !m.tracksDir(parent, rootID) {
 		return
 	}
-	m.rewatchTree(rootID, rootPath, seen, refresh)
+	if m.addDir(rootID, parent, refresh) == nil && seen != nil {
+		seen[parent] = true
+	}
+}
+
+func (m *Manager) tracksDir(dir, rootID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.dirRoots[dir][rootID]
+	return ok
 }
 
 // rewatchTree is the lenient counterpart of addDirTree; see rewatchRoot.
@@ -154,7 +168,7 @@ func (m *Manager) addDir(rootID, dir string, refresh bool) error {
 		stale = append(stale, m.forgetDirLocked(dir))
 	}
 	if prev, ok := m.idDirs[id]; hasID && ok && prev != dir {
-		stale = append(stale, m.forgetDirLocked(prev))
+		stale = append(stale, m.forgetDirTreeLocked(prev)...)
 		// Removing the stale watch also suppresses fsnotify's Rename for
 		// prev. Nothing else reports it when prev is a root, whose parent
 		// is not watched, so tell those roots they moved.
@@ -175,6 +189,7 @@ func (m *Manager) addDir(rootID, dir string, refresh bool) error {
 	m.mu.Lock()
 	if m.dirRoots[dir] == nil {
 		m.dirRoots[dir] = make(map[string]struct{})
+		m.linkDirLocked(dir)
 	}
 	m.dirRoots[dir][rootID] = struct{}{}
 	if hasID {
@@ -204,7 +219,65 @@ func (m *Manager) forgetDirLocked(dir string) string {
 			delete(m.idDirs, id)
 		}
 	}
+	m.unlinkDirLocked(dir)
 	return dir
+}
+
+// linkDirLocked adds dir under its parent in dirChildren, and the parent
+// under its own parent, until it reaches a link that already exists.
+func (m *Manager) linkDirLocked(dir string) {
+	for {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return
+		}
+		children := m.dirChildren[parent]
+		if children == nil {
+			children = make(map[string]struct{})
+			m.dirChildren[parent] = children
+		}
+		if _, ok := children[dir]; ok {
+			return
+		}
+		children[dir] = struct{}{}
+		dir = parent
+	}
+}
+
+// unlinkDirLocked removes dir from dirChildren once nothing at or below it
+// is watched, and then each ancestor left with nothing watched below it.
+func (m *Manager) unlinkDirLocked(dir string) {
+	for len(m.dirChildren[dir]) == 0 && m.dirRoots[dir] == nil {
+		delete(m.dirChildren, dir)
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return
+		}
+		delete(m.dirChildren[parent], dir)
+		dir = parent
+	}
+}
+
+// forgetDirTreeLocked forgets path and every watched directory below it and
+// returns their paths so the caller can remove the watches.
+func (m *Manager) forgetDirTreeLocked(path string) []string {
+	var subtree []string
+	pending := []string{path}
+	for len(pending) > 0 {
+		dir := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		subtree = append(subtree, dir)
+		for child := range m.dirChildren[dir] {
+			pending = append(pending, child)
+		}
+	}
+	var stale []string
+	for _, dir := range subtree {
+		if m.dirRoots[dir] != nil {
+			stale = append(stale, m.forgetDirLocked(dir))
+		}
+	}
+	return stale
 }
 
 // forgetDirTree drops the watches for path and every watched directory below
@@ -212,18 +285,8 @@ func (m *Manager) forgetDirLocked(dir string) string {
 // kernel keeps watching a moved directory, so without this its watches would
 // linger under paths that no longer exist.
 func (m *Manager) forgetDirTree(path string) {
-	path = filepath.Clean(path)
 	m.mu.Lock()
-	if m.dirRoots[path] == nil {
-		m.mu.Unlock()
-		return
-	}
-	var stale []string
-	for dir := range m.dirRoots {
-		if withinPath(path, dir) {
-			stale = append(stale, m.forgetDirLocked(dir))
-		}
-	}
+	stale := m.forgetDirTreeLocked(filepath.Clean(path))
 	m.mu.Unlock()
 	m.removeWatches(stale)
 }
