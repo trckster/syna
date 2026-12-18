@@ -365,6 +365,39 @@ func TestManagerWatchErrorRestoresLostWatches(t *testing.T) {
 	waitForChange(t, changes, "dir/file.txt")
 }
 
+func TestManagerWatchErrorSkipsDirectoriesItCannotWatch(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can watch unreadable directories")
+	}
+	root := t.TempDir()
+	locked := filepath.Join(root, "a-locked")
+	if err := os.Mkdir(locked, 0o755); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	mustWriteWatcherFile(t, filepath.Join(root, "z", "stable", "file.txt"), "file")
+	changes := make(chan Change, 64)
+	m := newTestManager(t, changes)
+	if err := m.AddRoot("root-1", root); err != nil {
+		t.Fatalf("AddRoot: %v", err)
+	}
+
+	// The rebuild walks a-locked first and cannot watch it; the directories
+	// after it must still get their watches, including one that was lost.
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	if err := m.watcher.Remove(filepath.Join(root, "z", "stable")); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	m.watcher.Errors <- errors.New("simulated overflow")
+	waitForRootChange(t, changes, "root-1", "")
+	waitForWatchedDirs(t, m, root, []string{".", "z", "z/stable"})
+
+	mustWriteWatcherFile(t, filepath.Join(root, "z", "stable", "file.txt"), "edited")
+	waitForChange(t, changes, "z/stable/file.txt")
+}
+
 func newTestManager(t *testing.T, changes chan Change) *Manager {
 	t.Helper()
 	m, err := New(func(change Change) {

@@ -61,19 +61,19 @@ func (m *Manager) AddRoot(rootID, absPath string) error {
 	m.mu.Lock()
 	m.rootDirs[rootID] = absPath
 	m.mu.Unlock()
-	if err := m.watchRoot(rootID, absPath, info); err != nil {
+	if !info.IsDir() {
+		parent := filepath.Dir(absPath)
+		if err := m.addDir(rootID, parent, false); err != nil {
+			m.RemoveRoot(rootID)
+			return err
+		}
+		return nil
+	}
+	if err := m.addDirTree(rootID, absPath); err != nil {
 		m.RemoveRoot(rootID)
 		return err
 	}
 	return nil
-}
-
-// watchRoot watches a directory root's whole tree, or a file root's parent.
-func (m *Manager) watchRoot(rootID, absPath string, info os.FileInfo) error {
-	if !info.IsDir() {
-		return m.addDir(rootID, filepath.Dir(absPath))
-	}
-	return m.addDirTree(rootID, absPath)
 }
 
 func (m *Manager) addDirTree(rootID, absPath string) error {
@@ -84,14 +84,53 @@ func (m *Manager) addDirTree(rootID, absPath string) error {
 		if !d.IsDir() {
 			return nil
 		}
-		if err := m.addDir(rootID, path); err != nil {
+		if err := m.addDir(rootID, path, false); err != nil {
 			return err
 		}
 		return nil
 	})
 }
 
-func (m *Manager) addDir(rootID, dir string) error {
+// rewatchRoot adds watches for a root like AddRoot, but skips directories
+// that vanish or cannot be watched instead of giving up on the rest of the
+// tree. It records each watched directory in seen when seen is not nil.
+func (m *Manager) rewatchRoot(rootID, rootPath string, seen map[string]bool, refresh bool) {
+	info, err := os.Stat(rootPath)
+	if err != nil {
+		return
+	}
+	if !info.IsDir() {
+		parent := filepath.Dir(rootPath)
+		if m.addDir(rootID, parent, refresh) == nil && seen != nil {
+			seen[parent] = true
+		}
+		return
+	}
+	m.rewatchTree(rootID, rootPath, seen, refresh)
+}
+
+// rewatchTree is the lenient counterpart of addDirTree; see rewatchRoot.
+func (m *Manager) rewatchTree(rootID, absPath string, seen map[string]bool, refresh bool) {
+	_ = filepath.WalkDir(absPath, func(path string, d os.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			// A failed directory read is reported after the directory
+			// itself was handled; carry on with its siblings.
+			return nil
+		}
+		if err := m.addDir(rootID, path, refresh); err != nil {
+			return filepath.SkipDir
+		}
+		if seen != nil {
+			seen[path] = true
+		}
+		return nil
+	})
+}
+
+// addDir watches dir for rootID. With refresh set, it re-adds the watch even
+// when dir is already tracked, in case the watch was lost without notice;
+// re-adding an existing inotify watch is a no-op.
+func (m *Manager) addDir(rootID, dir string, refresh bool) error {
 	dir = filepath.Clean(dir)
 	info, err := os.Stat(dir)
 	if err != nil {
@@ -102,6 +141,9 @@ func (m *Manager) addDir(rootID, dir string) error {
 	if roots := m.dirRoots[dir]; roots != nil && (!hasID || m.dirIDs[dir] == id) {
 		roots[rootID] = struct{}{}
 		m.mu.Unlock()
+		if refresh {
+			return m.addWatch(dir)
+		}
 		return nil
 	}
 	// Either dir now holds a different directory, or this directory is still
@@ -127,10 +169,8 @@ func (m *Manager) addDir(rootID, dir string) error {
 	for _, rootID := range movedRoots {
 		m.onChange(Change{RootID: rootID})
 	}
-	if err := m.watcher.Add(dir); err != nil && !errors.Is(err, fsnotify.ErrNonExistentWatch) {
-		if !isAlreadyWatched(err) {
-			return err
-		}
+	if err := m.addWatch(dir); err != nil {
+		return err
 	}
 	m.mu.Lock()
 	if m.dirRoots[dir] == nil {
@@ -142,6 +182,15 @@ func (m *Manager) addDir(rootID, dir string) error {
 		m.idDirs[id] = dir
 	}
 	m.mu.Unlock()
+	return nil
+}
+
+func (m *Manager) addWatch(dir string) error {
+	if err := m.watcher.Add(dir); err != nil && !errors.Is(err, fsnotify.ErrNonExistentWatch) {
+		if !isAlreadyWatched(err) {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -199,12 +248,10 @@ func (m *Manager) watchDir(path string, rootIDs []string) {
 		return
 	}
 	for _, rootID := range rootIDs {
-		_ = m.addDirTree(rootID, path)
+		m.rewatchTree(rootID, path, nil, false)
 	}
 	for rootID, rootPath := range inside {
-		if rootInfo, err := os.Stat(rootPath); err == nil {
-			_ = m.watchRoot(rootID, rootPath, rootInfo)
-		}
+		m.rewatchRoot(rootID, rootPath, nil, false)
 	}
 }
 
@@ -236,23 +283,30 @@ func (m *Manager) RemoveRoot(rootID string) {
 	}
 }
 
-// resyncWatches rebuilds every watch from the roots' current contents. Lost
-// events can hide new, moved or removed directories, so the existing watches
-// cannot be trusted to match the tree any more.
+// resyncWatches brings the watches back in line with the roots' current
+// contents after lost events, which can hide new, moved or removed
+// directories. It re-adds every directory's watch and then drops the tracked
+// paths it did not find, rather than removing all watches up front: each
+// removal queues an IN_IGNORED event, and mass removals on a large tree would
+// overflow the inotify queue again.
 func (m *Manager) resyncWatches() {
 	m.mu.Lock()
-	stale := make([]string, 0, len(m.dirRoots))
-	for dir := range m.dirRoots {
-		stale = append(stale, m.forgetDirLocked(dir))
-	}
 	roots := maps.Clone(m.rootDirs)
+	tracked := slices.Collect(maps.Keys(m.dirRoots))
 	m.mu.Unlock()
-	m.removeWatches(stale)
+	seen := make(map[string]bool)
 	for rootID, rootPath := range roots {
-		if info, err := os.Stat(rootPath); err == nil {
-			_ = m.watchRoot(rootID, rootPath, info)
+		m.rewatchRoot(rootID, rootPath, seen, true)
+	}
+	var stale []string
+	m.mu.Lock()
+	for _, dir := range tracked {
+		if !seen[dir] && m.dirRoots[dir] != nil {
+			stale = append(stale, m.forgetDirLocked(dir))
 		}
 	}
+	m.mu.Unlock()
+	m.removeWatches(stale)
 }
 
 func (m *Manager) loop() {
