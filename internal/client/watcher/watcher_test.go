@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -670,6 +671,53 @@ func TestManagerDropsOldTreeWhenRootIsReplaced(t *testing.T) {
 	waitForRootChangeWithin(t, changes, "root-1", "", 10*time.Second)
 	waitForWatchedDirs(t, m, root, []string{".", "newsub"})
 	checkDirIndex(t, m)
+}
+
+func TestManagerIgnoresFailedRemovalOfVanishedWatch(t *testing.T) {
+	root := t.TempDir()
+	changes := make(chan Change, 64)
+	m := newTestManager(t, changes)
+	if err := m.AddRoot("root-1", root); err != nil {
+		t.Fatalf("AddRoot: %v", err)
+	}
+
+	// fsnotify reports EINVAL when removing the watch of a directory that
+	// moved and was deleted before it read the move. Nothing was lost.
+	m.watcher.Errors <- syscall.EINVAL
+	assertNoWatcherChange(t, changes, 250*time.Millisecond)
+}
+
+func TestManagerReportsRenameOverEmptyDirectoryWithHints(t *testing.T) {
+	root := t.TempDir()
+	mustWriteWatcherFile(t, filepath.Join(root, "src", "file.txt"), "file")
+	if err := os.Mkdir(filepath.Join(root, "dst"), 0o755); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	changes := make(chan Change, 64)
+	m := newTestManager(t, changes)
+	if err := m.AddRoot("root-1", root); err != nil {
+		t.Fatalf("AddRoot: %v", err)
+	}
+
+	// The parent reports both paths, so the root needs no full rescan.
+	// os.Rename refuses to replace a directory; rename(2) replaces an empty one.
+	if err := syscall.Rename(filepath.Join(root, "src"), filepath.Join(root, "dst")); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	waitForWatchedDirs(t, m, root, []string{".", "dst"})
+	timeout := time.After(250 * time.Millisecond)
+	for {
+		select {
+		case change := <-changes:
+			if change.RelPathHint == "" {
+				t.Fatalf("unexpected full rescan %+v", change)
+			}
+		case <-timeout:
+			mustWriteWatcherFile(t, filepath.Join(root, "dst", "file.txt"), "edited")
+			waitForChange(t, changes, "dst/file.txt")
+			return
+		}
+	}
 }
 
 func TestManagerWatchErrorRestoresLostWatches(t *testing.T) {

@@ -205,7 +205,6 @@ func (m *Manager) addDir(rootID, dir string, refresh bool) error {
 	keptRoots := m.dirRoots[dir]
 	if keptRoots != nil {
 		stale = append(stale, m.forgetDirTreeLocked(dir)...)
-		notify = append(notify, slices.Collect(maps.Keys(keptRoots))...)
 		notify = append(notify, m.rootsWithinLocked(dir)...)
 	}
 	aliased := false
@@ -489,7 +488,13 @@ func (m *Manager) loop() {
 // holding the lock that Add and Remove take, so loop, which calls those, must
 // not be the one receiving them.
 func (m *Manager) drainErrors() {
-	for range m.watcher.Errors {
+	for err := range m.watcher.Errors {
+		// fsnotify reports EINVAL when it removes the watch of a directory
+		// that moved and was then deleted; the kernel had already dropped
+		// the watch, and no events were lost.
+		if errors.Is(err, syscall.EINVAL) {
+			continue
+		}
 		select {
 		case m.watchErrs <- struct{}{}:
 		default:
