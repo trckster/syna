@@ -117,8 +117,9 @@ func (m *Manager) AddRoot(rootID, absPath string) error {
 }
 
 // addDirTree takes watchMu for each directory rather than for the whole
-// walk, which on a large root would hold up the event loop. That is safe
-// because it only adds watches, never drops ones it did not see.
+// walk, which on a large root would hold up the event loop. Each addDir is
+// consistent on its own, and unlike a resync the walk never drops a path
+// because it did not see it.
 func (m *Manager) addDirTree(rootID, absPath string) error {
 	return filepath.WalkDir(absPath, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -193,7 +194,9 @@ func (m *Manager) addDir(rootID, dir string, refresh bool) error {
 	// watched under the path it was moved from. Adding dir would then reuse
 	// the stale inotify watch, which fsnotify drops once it handles the move.
 	var stale, movedRoots []string
-	if m.dirRoots[dir] != nil {
+	// Roots watch a path, whichever directory it holds.
+	keptRoots := m.dirRoots[dir]
+	if keptRoots != nil {
 		stale = append(stale, m.forgetDirLocked(dir))
 	}
 	aliased := false
@@ -225,7 +228,10 @@ func (m *Manager) addDir(rootID, dir string, refresh bool) error {
 	}
 	m.mu.Lock()
 	if m.dirRoots[dir] == nil {
-		m.dirRoots[dir] = make(map[string]struct{})
+		if keptRoots == nil {
+			keptRoots = make(map[string]struct{})
+		}
+		m.dirRoots[dir] = keptRoots
 		m.linkDirLocked(dir)
 	}
 	m.dirRoots[dir][rootID] = struct{}{}

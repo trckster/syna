@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -525,6 +526,66 @@ func TestManagerLeavesDirectoryReachedThroughTwoPathsAlone(t *testing.T) {
 
 	mustWriteWatcherFile(t, filepath.Join(realDocs, "sub", "file.txt"), "edited")
 	waitForRootChange(t, changes, "root-real", "sub/file.txt")
+}
+
+func TestManagerKeepsSiblingFileRootsWhenParentIsReplaced(t *testing.T) {
+	base := t.TempDir()
+	parent := filepath.Join(base, "p")
+	first := filepath.Join(parent, "x")
+	second := filepath.Join(parent, "y")
+	mustWriteWatcherFile(t, first, "x")
+	mustWriteWatcherFile(t, second, "y")
+	changes := make(chan Change, 1<<14)
+	var stall sync.Mutex
+	m, err := New(func(change Change) {
+		stall.Lock()
+		stall.Unlock()
+		select {
+		case changes <- change:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	if err := m.AddRoot("root-x", first); err != nil {
+		t.Fatalf("AddRoot(x): %v", err)
+	}
+	if err := m.AddRoot("root-y", second); err != nil {
+		t.Fatalf("AddRoot(y): %v", err)
+	}
+
+	// Stall the loop behind more events than the buffer holds, so the old
+	// watch's IN_MOVE_SELF is still unread when the daemon re-adds root-x
+	// for the replaced parent.
+	stall.Lock()
+	mustWriteWatcherFile(t, first, "x edited")
+	for i := 0; i < 2*eventBuffer; i++ {
+		mustWriteWatcherFile(t, filepath.Join(parent, fmt.Sprintf("f%04d", i)), "")
+	}
+	if err := os.Rename(parent, filepath.Join(base, "p.old")); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	mustWriteWatcherFile(t, first, "x")
+	mustWriteWatcherFile(t, second, "y")
+	if err := m.AddRoot("root-x", first); err != nil {
+		t.Fatalf("AddRoot(x) again: %v", err)
+	}
+	stall.Unlock()
+
+	mustWriteWatcherFile(t, second, "y edited")
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case change := <-changes:
+			if change.RootID == "root-y" {
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for a change to root-y")
+		}
+	}
 }
 
 func TestManagerWatchErrorRestoresLostWatches(t *testing.T) {
