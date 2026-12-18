@@ -196,14 +196,22 @@ func (m *Manager) addDir(rootID, dir string, refresh bool) error {
 	if m.dirRoots[dir] != nil {
 		stale = append(stale, m.forgetDirLocked(dir))
 	}
+	aliased := false
 	if prev, ok := m.idDirs[id]; ok && prev != dir {
-		stale = append(stale, m.forgetDirTreeLocked(prev)...)
-		// Removing the stale watch also suppresses fsnotify's Rename for
-		// prev. Nothing else reports it when prev is a root, whose parent
-		// is not watched, so tell those roots they moved.
-		for rootID, rootPath := range m.rootDirs {
-			if withinPath(prev, rootPath) {
-				movedRoots = append(movedRoots, rootID)
+		if prevInfo, err := os.Stat(prev); err == nil && fileIDOf(prevInfo) == id {
+			// prev still leads to this directory too, through a symlinked
+			// ancestor or a bind mount, so it did not move. inotify watches
+			// it once, and fsnotify keeps reporting it under prev.
+			aliased = true
+		} else {
+			stale = append(stale, m.forgetDirTreeLocked(prev)...)
+			// Removing the stale watch also suppresses fsnotify's Rename
+			// for prev. Nothing else reports it when prev is a root, whose
+			// parent is not watched, so tell those roots they moved.
+			for rootID, rootPath := range m.rootDirs {
+				if withinPath(prev, rootPath) {
+					movedRoots = append(movedRoots, rootID)
+				}
 			}
 		}
 	}
@@ -222,7 +230,9 @@ func (m *Manager) addDir(rootID, dir string, refresh bool) error {
 	}
 	m.dirRoots[dir][rootID] = struct{}{}
 	m.dirIDs[dir] = id
-	m.idDirs[id] = dir
+	if !aliased {
+		m.idDirs[id] = dir
+	}
 	m.mu.Unlock()
 	return nil
 }

@@ -499,6 +499,34 @@ func TestManagerKeepsWatchesConsistentWithConcurrentAddRoot(t *testing.T) {
 	checkDirIndex(t, m)
 }
 
+func TestManagerLeavesDirectoryReachedThroughTwoPathsAlone(t *testing.T) {
+	base := t.TempDir()
+	realDocs := filepath.Join(base, "real", "docs")
+	mustWriteWatcherFile(t, filepath.Join(realDocs, "sub", "file.txt"), "file")
+	if err := os.Symlink(filepath.Join(base, "real"), filepath.Join(base, "link")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	alias := filepath.Join(base, "link", "docs")
+	changes := make(chan Change, 64)
+	m := newTestManager(t, changes)
+
+	// Both roots lead to the same directories, which inotify watches once.
+	// The daemon re-adds roots after every rescan; that must not look like
+	// the directories moving back and forth between the two paths.
+	for i := 0; i < 3; i++ {
+		if err := m.AddRoot("root-real", realDocs); err != nil {
+			t.Fatalf("AddRoot(realDocs): %v", err)
+		}
+		if err := m.AddRoot("root-alias", alias); err != nil {
+			t.Fatalf("AddRoot(alias): %v", err)
+		}
+	}
+	assertNoWatcherChange(t, changes, 250*time.Millisecond)
+
+	mustWriteWatcherFile(t, filepath.Join(realDocs, "sub", "file.txt"), "edited")
+	waitForRootChange(t, changes, "root-real", "sub/file.txt")
+}
+
 func TestManagerWatchErrorRestoresLostWatches(t *testing.T) {
 	root := t.TempDir()
 	mustWriteWatcherFile(t, filepath.Join(root, "dir", "file.txt"), "file")
