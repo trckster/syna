@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -171,6 +172,30 @@ func waitForChange(t *testing.T, changes <-chan Change, wantHint string) {
 func waitForRootChange(t *testing.T, changes <-chan Change, wantRootID, wantHint string) {
 	t.Helper()
 	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case change := <-changes:
+			if change.RootID == wantRootID && change.RelPathHint == wantHint {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for root %q hint %q", wantRootID, wantHint)
+		}
+	}
+}
+
+func waitForStall(t *testing.T, stalled <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-stalled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("watcher loop never reported a change")
+	}
+}
+
+func waitForRootChangeWithin(t *testing.T, changes <-chan Change, wantRootID, wantHint string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.After(timeout)
 	for {
 		select {
 		case change := <-changes:
@@ -540,8 +565,15 @@ func TestManagerKeepsSiblingFileRootsWhenParentIsReplaced(t *testing.T) {
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseLoop := func() { releaseOnce.Do(func() { close(release) }) }
+	stalled := make(chan struct{})
+	var once atomic.Bool
 	m, err := New(func(change Change) {
-		<-release
+		// Only the loop's first change waits; AddRoot reports changes too,
+		// so the test waits for the loop to stall before calling it.
+		if once.CompareAndSwap(false, true) {
+			close(stalled)
+			<-release
+		}
 		select {
 		case changes <- change:
 		default:
@@ -565,6 +597,7 @@ func TestManagerKeepsSiblingFileRootsWhenParentIsReplaced(t *testing.T) {
 	// watch's IN_MOVE_SELF is still unread when the daemon re-adds root-x
 	// for the replaced parent.
 	mustWriteWatcherFile(t, first, "x edited")
+	waitForStall(t, stalled)
 	for i := 0; i < 2*eventBuffer; i++ {
 		mustWriteWatcherFile(t, filepath.Join(parent, fmt.Sprintf("f%04d", i)), "")
 	}
@@ -578,18 +611,65 @@ func TestManagerKeepsSiblingFileRootsWhenParentIsReplaced(t *testing.T) {
 	}
 	releaseLoop()
 
+	// The replacement itself must reach root-y, whose file changed with it.
+	waitForRootChangeWithin(t, changes, "root-y", "", 10*time.Second)
 	mustWriteWatcherFile(t, second, "y edited")
-	deadline := time.After(10 * time.Second)
-	for {
+	waitForRootChangeWithin(t, changes, "root-y", "", 10*time.Second)
+}
+
+func TestManagerDropsOldTreeWhenRootIsReplaced(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "r")
+	mustWriteWatcherFile(t, filepath.Join(root, "oldsub", "a.txt"), "a")
+	changes := make(chan Change, 1<<14)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseLoop := func() { releaseOnce.Do(func() { close(release) }) }
+	stalled := make(chan struct{})
+	var first atomic.Bool
+	m, err := New(func(change Change) {
+		// Only the loop's first change waits; AddRoot reports changes too,
+		// so the test waits for the loop to stall before calling it.
+		if first.CompareAndSwap(false, true) {
+			close(stalled)
+			<-release
+		}
 		select {
-		case change := <-changes:
-			if change.RootID == "root-y" {
-				return
-			}
-		case <-deadline:
-			t.Fatal("timed out waiting for a change to root-y")
+		case changes <- change:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() {
+		releaseLoop()
+		_ = m.Close()
+	})
+	if err := m.AddRoot("root-1", root); err != nil {
+		t.Fatalf("AddRoot: %v", err)
+	}
+
+	// As in the sibling test, the old root's IN_MOVE_SELF is still unread
+	// when the daemon re-adds the root that was swapped in place.
+	for i := 0; i < 2*eventBuffer; i++ {
+		mustWriteWatcherFile(t, filepath.Join(root, fmt.Sprintf("f%04d", i)), "")
+		if i == 0 {
+			waitForStall(t, stalled)
 		}
 	}
+	if err := os.Rename(root, filepath.Join(base, "r.old")); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	mustWriteWatcherFile(t, filepath.Join(root, "newsub", "b.txt"), "b")
+	if err := m.AddRoot("root-1", root); err != nil {
+		t.Fatalf("AddRoot again: %v", err)
+	}
+	releaseLoop()
+
+	waitForRootChangeWithin(t, changes, "root-1", "", 10*time.Second)
+	waitForWatchedDirs(t, m, root, []string{".", "newsub"})
+	checkDirIndex(t, m)
 }
 
 func TestManagerWatchErrorRestoresLostWatches(t *testing.T) {

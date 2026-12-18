@@ -67,6 +67,8 @@ func fileIDOf(info os.FileInfo) fileID {
 	return fileID{dev: uint64(st.Dev), ino: st.Ino}
 }
 
+// New starts watching. onChange is called from the event loop and from
+// AddRoot, and must not block.
 func New(onChange func(Change)) (*Manager, error) {
 	w, err := fsnotify.NewBufferedWatcher(eventBuffer)
 	if err != nil {
@@ -193,11 +195,18 @@ func (m *Manager) addDir(rootID, dir string, refresh bool) error {
 	// Either dir now holds a different directory, or this directory is still
 	// watched under the path it was moved from. Adding dir would then reuse
 	// the stale inotify watch, which fsnotify drops once it handles the move.
-	var stale, movedRoots []string
+	//
+	// Removing the stale watches also suppresses fsnotify's Rename for the
+	// old directory if it has not been read yet. Nothing else reports it
+	// when the directory is a root or a file root's parent, whose parent is
+	// not watched, so tell the affected roots instead.
+	var stale, notify []string
 	// Roots watch a path, whichever directory it holds.
 	keptRoots := m.dirRoots[dir]
 	if keptRoots != nil {
-		stale = append(stale, m.forgetDirLocked(dir))
+		stale = append(stale, m.forgetDirTreeLocked(dir)...)
+		notify = append(notify, slices.Collect(maps.Keys(keptRoots))...)
+		notify = append(notify, m.rootsWithinLocked(dir)...)
 	}
 	aliased := false
 	if prev, ok := m.idDirs[id]; ok && prev != dir {
@@ -208,19 +217,13 @@ func (m *Manager) addDir(rootID, dir string, refresh bool) error {
 			aliased = true
 		} else {
 			stale = append(stale, m.forgetDirTreeLocked(prev)...)
-			// Removing the stale watch also suppresses fsnotify's Rename
-			// for prev. Nothing else reports it when prev is a root, whose
-			// parent is not watched, so tell those roots they moved.
-			for rootID, rootPath := range m.rootDirs {
-				if withinPath(prev, rootPath) {
-					movedRoots = append(movedRoots, rootID)
-				}
-			}
+			notify = append(notify, m.rootsWithinLocked(prev)...)
 		}
 	}
 	m.mu.Unlock()
 	m.removeWatches(stale)
-	for _, rootID := range movedRoots {
+	slices.Sort(notify)
+	for _, rootID := range slices.Compact(notify) {
 		m.onChange(Change{RootID: rootID})
 	}
 	if err := m.addWatch(dir); err != nil {
@@ -241,6 +244,16 @@ func (m *Manager) addDir(rootID, dir string, refresh bool) error {
 	}
 	m.mu.Unlock()
 	return nil
+}
+
+func (m *Manager) rootsWithinLocked(path string) []string {
+	var roots []string
+	for rootID, rootPath := range m.rootDirs {
+		if withinPath(path, rootPath) {
+			roots = append(roots, rootID)
+		}
+	}
+	return roots
 }
 
 func (m *Manager) addWatch(dir string) error {
