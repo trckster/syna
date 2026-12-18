@@ -544,6 +544,59 @@ func trackedDir(m *Manager, dir string) bool {
 	return m.dirRoots[dir] != nil
 }
 
+func TestManagerSurvivesWatchedDirectoryRenamedThenDeleted(t *testing.T) {
+	root := t.TempDir()
+	// Large enough for every change the loop below causes, so the probe's
+	// change is not dropped; a full channel must not block a stalled loop.
+	changes := make(chan Change, 1<<14)
+	m, err := New(func(change Change) {
+		select {
+		case changes <- change:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	// A stalled watcher also blocks Close, so only close it after a pass.
+	t.Cleanup(func() {
+		if !t.Failed() {
+			_ = m.Close()
+		}
+	})
+	if err := m.AddRoot("root-1", root); err != nil {
+		t.Fatalf("AddRoot: %v", err)
+	}
+
+	// fsnotify reports the failed removal of a watch whose directory is
+	// already gone while holding the lock that Remove needs.
+	for i := 0; i < 300; i++ {
+		if err := os.MkdirAll(filepath.Join(root, "a", "sub"), 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		waitForTrackedDir(t, m, filepath.Join(root, "a", "sub"))
+		if err := os.Rename(filepath.Join(root, "a"), filepath.Join(root, "b")); err != nil {
+			t.Fatalf("Rename: %v", err)
+		}
+		if err := os.RemoveAll(filepath.Join(root, "b")); err != nil {
+			t.Fatalf("RemoveAll: %v", err)
+		}
+	}
+	mustWriteWatcherFile(t, filepath.Join(root, "probe.txt"), "probe")
+	waitForChange(t, changes, "probe.txt")
+}
+
+func waitForTrackedDir(t *testing.T, m *Manager, dir string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !trackedDir(m, dir) {
+		if time.Now().After(deadline) {
+			t.Fatalf("watcher stalled: %s never got a watch", dir)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func newTestManager(t *testing.T, changes chan Change) *Manager {
 	t.Helper()
 	m, err := New(func(change Change) {

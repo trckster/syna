@@ -44,6 +44,8 @@ type Manager struct {
 	// any unwatched ancestors, so a subtree can be forgotten without
 	// scanning every watched directory.
 	dirChildren map[string]map[string]struct{}
+	// watchErrs carries watch errors from drainErrors to loop.
+	watchErrs chan struct{}
 }
 
 func New(onChange func(Change)) (*Manager, error) {
@@ -59,7 +61,9 @@ func New(onChange func(Change)) (*Manager, error) {
 		dirIDs:      make(map[string]fileID),
 		idDirs:      make(map[fileID]string),
 		dirChildren: make(map[string]map[string]struct{}),
+		watchErrs:   make(chan struct{}, 1),
 	}
+	go m.drainErrors()
 	go m.loop()
 	return m, nil
 }
@@ -426,15 +430,25 @@ func (m *Manager) loop() {
 			for _, change := range changes {
 				m.onChange(change)
 			}
-		case _, ok := <-m.watcher.Errors:
-			if !ok {
-				return
-			}
+		case <-m.watchErrs:
 			// Watch errors (notably inotify queue overflow) mean events may
 			// have been lost; rebuild the watches and trigger a full rescan
 			// of every tracked root.
 			m.resyncWatches()
 			m.notifyAllRoots()
+		}
+	}
+}
+
+// drainErrors receives watch errors and passes them to loop, folding errors
+// that arrive while loop is busy into one. fsnotify sends some errors while
+// holding the lock that Add and Remove take, so loop, which calls those, must
+// not be the one receiving them.
+func (m *Manager) drainErrors() {
+	for range m.watcher.Errors {
+		select {
+		case m.watchErrs <- struct{}{}:
+		default:
 		}
 	}
 }
